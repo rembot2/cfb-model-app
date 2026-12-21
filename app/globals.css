@@ -1498,7 +1498,7 @@ textarea:focus {
 
 table {
   border-collapse: collapse;
-  min-width: 920px;
+  min-width: 0;
   width: 100%;
 }
 
@@ -1667,5 +1667,35 @@ tbody tr.summary-total-row:nth-child(even) {
 
   .nav {
     grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 640px) {
+  .main-inner {
+    padding: 14px;
+  }
+
+  .national-board-panel {
+    padding: 12px;
+  }
+
+  .national-board-panel .table-shell {
+    overflow-x: auto;
+  }
+
+  .national-board-panel th,
+  .national-board-panel td {
+    font-size: 12px;
+    padding: 8px 5px;
+  }
+
+  .national-board-panel th {
+    font-size: 10px;
+    letter-spacing: 0.03em;
+  }
+
+  .national-board-panel td:nth-child(2) {
+    white-space: normal;
+    word-break: break-word;
   }
 }

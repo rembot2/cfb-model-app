@@ -33,7 +33,7 @@ export default async function RatingsPage({ searchParams }: { searchParams?: { s
         <SummaryTile label="Top Defense" value={leader(rows, 'def_rating')} detail="Best defensive rating" />
       </section>
 
-      <section className="panel table-panel">
+      <section className="panel table-panel national-board-panel">
         <div className="panel-header">
           <div>
             <h3>National Board</h3>

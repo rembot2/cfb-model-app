@@ -8,7 +8,11 @@ export function getPublicSupabase() {
     throw new Error('Missing NEXT_PUBLIC_SUPABASE_URL or NEXT_PUBLIC_SUPABASE_ANON_KEY');
   }
 
-  return createClient(url, key);
+  return createClient(url, key, {
+    global: {
+      fetch: (input, init) => fetch(input, { ...init, cache: 'no-store' })
+    }
+  });
 }
 
 export function getServiceSupabase() {
@@ -22,6 +26,9 @@ export function getServiceSupabase() {
   return createClient(url, key, {
     auth: {
       persistSession: false
+    },
+    global: {
+      fetch: (input, init) => fetch(input, { ...init, cache: 'no-store' })
     }
   });
 }

@@ -483,7 +483,20 @@ textarea:focus {
 }
 
 .dashboard-grid {
-  grid-template-columns: 1.2fr 0.85fr 0.85fr;
+  grid-template-columns: minmax(0, 1.25fr) minmax(0, 0.95fr) minmax(0, 0.95fr);
+}
+
+.dashboard-grid .panel {
+  min-width: 0;
+}
+
+.dashboard-grid .bar-row {
+  gap: 8px;
+  grid-template-columns: minmax(0, 1fr) minmax(48px, 1.1fr) 54px;
+}
+
+.dashboard-grid .panel:first-child .bar-row {
+  grid-template-columns: minmax(96px, 1.15fr) minmax(56px, 1fr) 52px;
 }
 
 .card,
@@ -552,9 +565,16 @@ textarea:focus {
 .panel-header {
   align-items: baseline;
   display: flex;
-  gap: 12px;
+  gap: 10px;
   justify-content: space-between;
   margin-bottom: 12px;
+}
+
+.panel-header .muted,
+.panel-header .team-link {
+  flex-shrink: 0;
+  font-size: 12px;
+  white-space: nowrap;
 }
 
 .panel h3 {

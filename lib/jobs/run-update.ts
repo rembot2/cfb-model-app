@@ -3,9 +3,14 @@ import { CfbdClient, type CfbdGame, type CfbdTeamGameStat } from '../data/cfbd';
 import { computeOn3Composite, fetchOn3Roster } from '../data/on3';
 import { evaluateRatedGames, summarizeEvaluatedGames, type EvaluatedGame, type RatedGame } from '../model/evaluate';
 import { optimizeWeights } from '../model/optimizer';
-import { DEFAULT_CALIBRATION, DEFAULT_WEIGHTS, formatSignedSpread, gradeModelVsVegas, predictGame } from '../model/predict';
+import { DEFAULT_CALIBRATION, DEFAULT_WEIGHTS, calculateMatchupAdvantages, formatModelSpread, formatSignedSpread, gradeModelVsVegas, predictGame } from '../model/predict';
 import { calculateTeamRatings, type RawTeamGameStat } from '../model/ratings';
+import { buildMlFeaturesFromRatings, predictMlGame } from '../model/ml-predict';
+import { isServiceAcademy, type CoachVotRating } from '../model/coach-vot';
 import type { CoachInfluence, ModelCalibration, ModelWeights, Rating, RatingFormula } from '../model/types';
+
+const V2_RIDGE_LAMBDA = 2.0;
+const V2_COACH_VOT_SCALE = { offScale: 2.0, defScale: 2.0, netScale: 2.0 };
 
 type UpdateOptions = {
   season: number;
@@ -18,15 +23,56 @@ type UpdateOptions = {
 
 export type UpdateStep = 'teams' | 'games' | 'stats' | 'rosters' | 'coaches' | 'ratings' | 'predictions' | 'backtest' | 'optimizer';
 
+type UnitPriorRow = {
+  team: string;
+  qb: number;
+  rb: number;
+  wr: number;
+  te: number;
+  ol: number;
+  dl: number;
+  lb: number;
+  cb: number;
+  s: number;
+  rush_off_unit: number;
+  pass_off_unit: number;
+  rush_def_unit: number;
+  pass_def_unit: number;
+  composite_unit: number;
+};
+
+type CoachVotRow = {
+  team: string;
+  hc_name: string | null;
+  oc_names: string[] | null;
+  dc_names: string[] | null;
+  hc_off_vot: number;
+  hc_def_vot: number;
+  hc_net_vot: number;
+  oc_off_vot: number;
+  dc_def_vot: number;
+  off_coach_vot: number;
+  def_coach_vot: number;
+  games_used: number;
+};
+
+type V2SeasonPriors = {
+  talentScores: Record<string, number>;
+  positionRatingsOverride: Record<string, Record<string, number>>;
+  unitTalentOverride: Record<string, { rushOff: number; passOff: number; rushDef: number; passDef: number }>;
+  coachVot: Record<string, CoachVotRating>;
+  coachVotRaw: Record<string, CoachVotRow>;
+  unitPriors: Record<string, UnitPriorRow>;
+  returningProduction: Record<string, { ret_prod: number; off_ret: number; def_ret: number; percent_ppa: number }>;
+};
+
 type WeeklyRatingSource = {
   rawStats: RawTeamGameStat[];
-  rosterRows: any[];
-  coachRows: any[];
-  talentScores: Record<string, number>;
-  returningProduction: Record<string, { ret_prod: number; off_ret: number; def_ret: number }>;
+  priors: V2SeasonPriors;
 };
 
 const weeklyRatingSourceCache = new Map<number, Promise<WeeklyRatingSource>>();
+const v2PriorsCache = new Map<number, Promise<V2SeasonPriors>>();
 const vegasLineCache = new Map<number, Promise<Map<string, number>>>();
 const fbsTeamCache = new Map<number, Promise<Set<string>>>();
 const gamesRefreshCache = new Map<number, Promise<unknown>>();
@@ -67,7 +113,7 @@ export async function runModelUpdate(options: UpdateOptions) {
     if (steps.has('ratings'))     result.ratings     = await calculateRatings(options.season);
     if (steps.has('predictions')) result.predictions = await generatePredictions(options.season);
     if (steps.has('optimizer'))   result.optimizer   = await runOptimizerThroughSeason(await getLatestCompletedSeason() ?? options.season);
-    if (steps.has('backtest'))    result.backtest    = await runBacktest(options.season, options.optimizeBacktest !== false);
+    if (steps.has('backtest'))    result.backtest    = await runBacktest(options.season, Boolean(options.optimizeBacktest));
 
     await supabase
       .from('job_runs')
@@ -95,7 +141,7 @@ export async function runModelUpdate(options: UpdateOptions) {
 
 function normalizeSteps(options: UpdateOptions) {
   if (options.steps?.length) return new Set(options.steps);
-  const defaults: UpdateStep[] = ['teams', 'games', 'stats', 'rosters', 'coaches', 'ratings', 'predictions'];
+  const defaults: UpdateStep[] = ['teams', 'games', 'stats', 'ratings', 'predictions'];
   if (options.includeBacktest) defaults.push('backtest');
   return new Set(defaults);
 }
@@ -290,10 +336,128 @@ async function fetchRosters(
   };
 }
 
+async function loadV2SeasonPriors(season: number): Promise<V2SeasonPriors> {
+  const cached = v2PriorsCache.get(season);
+  if (cached) return cached;
+  const promise = fetchV2SeasonPriors(season);
+  v2PriorsCache.set(season, promise);
+  return promise;
+}
+
+async function fetchV2SeasonPriors(season: number): Promise<V2SeasonPriors> {
+  const supabase = getServiceSupabase();
+  const [unitRes, votRes, rpRes] = await Promise.all([
+    supabase.from('team_unit_priors').select('*').eq('season', season),
+    supabase.from('coach_vot_ratings').select('*').eq('season', season),
+    supabase.from('returning_production').select('team,ret_prod,off_ret,def_ret,percent_ppa').eq('season', season)
+  ]);
+
+  if (unitRes.error) throw unitRes.error;
+  if (votRes.error) throw votRes.error;
+  if (rpRes.error) throw rpRes.error;
+
+  const talentScores: Record<string, number> = {};
+  const positionRatingsOverride: Record<string, Record<string, number>> = {};
+  const unitTalentOverride: Record<string, { rushOff: number; passOff: number; rushDef: number; passDef: number }> = {};
+  const unitPriors: Record<string, UnitPriorRow> = {};
+
+  for (const row of unitRes.data || []) {
+    const team = String(row.team);
+    const typed: UnitPriorRow = {
+      team,
+      qb: numberOrNull(row.qb) ?? 75,
+      rb: numberOrNull(row.rb) ?? 75,
+      wr: numberOrNull(row.wr) ?? 75,
+      te: numberOrNull(row.te) ?? 75,
+      ol: numberOrNull(row.ol) ?? 75,
+      dl: numberOrNull(row.dl) ?? 75,
+      lb: numberOrNull(row.lb) ?? 75,
+      cb: numberOrNull(row.cb) ?? 75,
+      s: numberOrNull(row.s) ?? 75,
+      rush_off_unit: numberOrNull(row.rush_off_unit) ?? 75,
+      pass_off_unit: numberOrNull(row.pass_off_unit) ?? 75,
+      rush_def_unit: numberOrNull(row.rush_def_unit) ?? 75,
+      pass_def_unit: numberOrNull(row.pass_def_unit) ?? 75,
+      composite_unit: numberOrNull(row.composite_unit) ?? 75
+    };
+    unitPriors[team] = typed;
+    talentScores[team] = typed.composite_unit;
+    positionRatingsOverride[team] = {
+      QB: typed.qb,
+      RB: typed.rb,
+      WR: typed.wr,
+      TE: typed.te,
+      OL: typed.ol,
+      DL: typed.dl,
+      LB: typed.lb,
+      CB: typed.cb,
+      S: typed.s
+    };
+    unitTalentOverride[team] = {
+      rushOff: typed.rush_off_unit,
+      passOff: typed.pass_off_unit,
+      rushDef: typed.rush_def_unit,
+      passDef: typed.pass_def_unit
+    };
+  }
+
+  const coachVot: Record<string, CoachVotRating> = {};
+  const coachVotRaw: Record<string, CoachVotRow> = {};
+  for (const row of votRes.data || []) {
+    const team = String(row.team);
+    const typed: CoachVotRow = {
+      team,
+      hc_name: row.hc_name ? String(row.hc_name) : null,
+      oc_names: Array.isArray(row.oc_names) ? row.oc_names.map(String) : [],
+      dc_names: Array.isArray(row.dc_names) ? row.dc_names.map(String) : [],
+      hc_off_vot: numberOrNull(row.hc_off_vot) ?? 0,
+      hc_def_vot: numberOrNull(row.hc_def_vot) ?? 0,
+      hc_net_vot: numberOrNull(row.hc_net_vot) ?? 0,
+      oc_off_vot: numberOrNull(row.oc_off_vot) ?? 0,
+      dc_def_vot: numberOrNull(row.dc_def_vot) ?? 0,
+      off_coach_vot: numberOrNull(row.off_coach_vot) ?? 0,
+      def_coach_vot: numberOrNull(row.def_coach_vot) ?? 0,
+      games_used: numberOrNull(row.games_used) ?? 0
+    };
+    coachVotRaw[team] = typed;
+    coachVot[team] = {
+      coachName: typed.hc_name || '',
+      role: 'hc',
+      seasonsUsed: [],
+      weightedGames: typed.games_used,
+      rawOffVot: typed.off_coach_vot,
+      rawDefVot: typed.def_coach_vot,
+      rawNetVot: typed.hc_net_vot,
+      offVot: typed.off_coach_vot,
+      defVot: typed.def_coach_vot,
+      netVot: typed.hc_net_vot
+    };
+  }
+
+  const returningProduction: Record<string, { ret_prod: number; off_ret: number; def_ret: number; percent_ppa: number }> = {};
+  for (const row of rpRes.data || []) {
+    returningProduction[String(row.team)] = {
+      ret_prod: numberOrNull(row.ret_prod) ?? 0.5,
+      off_ret: numberOrNull(row.off_ret) ?? 0.5,
+      def_ret: numberOrNull(row.def_ret) ?? 0.5,
+      percent_ppa: numberOrNull(row.percent_ppa) ?? numberOrNull(row.ret_prod) ?? 0.5
+    };
+  }
+
+  return {
+    talentScores,
+    positionRatingsOverride,
+    unitTalentOverride,
+    coachVot,
+    coachVotRaw,
+    unitPriors,
+    returningProduction
+  };
+}
+
 async function calculateRatings(season: number) {
   const supabase = getServiceSupabase();
   const statRows: any[] = [];
-  const rosterRows: any[] = [];
   const pageSize = 1000;
 
   for (let from = 0; ; from += pageSize) {
@@ -312,62 +476,30 @@ async function calculateRatings(season: number) {
     if (!data || data.length < pageSize) break;
   }
 
-  for (let from = 0; ; from += pageSize) {
-    const { data, error } = await supabase
-      .from('roster_players')
-      .select('season,team,player_name,position,rating,source')
-      .eq('season', season)
-      .order('team', { ascending: true })
-      .order('player_name', { ascending: true })
-      .order('id', { ascending: true })
-      .range(from, from + pageSize - 1);
-    if (error) throw error;
-    rosterRows.push(...(data || []));
-    if (!data || data.length < pageSize) break;
-  }
-
-  const { data: coachRows, error: coachError } = await supabase
-    .from('coach_configs')
-    .select('team,coach_name,hire_year,offense_rating,defense_rating,development_rating');
-  if (coachError) throw coachError;
-
-  const { data: rpRows, error: rpError } = await supabase
-    .from('returning_production')
-    .select('team,ret_prod,off_ret,def_ret')
-    .eq('season', season);
-  if (rpError) throw rpError;
-
-  const returningProduction: Record<string, { ret_prod: number; off_ret: number; def_ret: number }> = {};
-  for (const row of rpRows || []) {
-    returningProduction[row.team] = {
-      ret_prod: row.ret_prod,
-      off_ret:  row.off_ret,
-      def_ret:  row.def_ret
-    };
-  }
-
-  const activeConfig = await loadActiveModelConfig();
-  const talentScores = buildTalentScores(rosterRows, season);
-  const coachDiagnostics = buildCoachDiagnostics(coachRows || [], talentScores, activeConfig.coachInfluence);
+  const [activeConfig, priors] = await Promise.all([
+    loadActiveModelConfig(),
+    loadV2SeasonPriors(season)
+  ]);
 
   const ratings = calculateTeamRatings(
     statRows.map(mapRawStatRow),
-    talentScores,
+    priors.talentScores,
     {
       season,
       recencyWeight: activeConfig.ratingFormula.recencyWeight,
       iterations: 20,
       talentWeight: activeConfig.ratingFormula.talentWeight,
-      // Historical ratings should retain every team with performance data.
-      // The preseason 2026 model is intentionally limited to seeded rosters.
-      requireTalent: season >= 2026,
-      rosterPlayers: rosterRows,
+      requireTalent: season >= 2026 && Object.keys(priors.talentScores).length > 0,
+      useRidge: true,
+      ridgeLambda: V2_RIDGE_LAMBDA,
+      coachVot: priors.coachVot,
+      coachVotScale: V2_COACH_VOT_SCALE,
+      positionRatingsOverride: priors.positionRatingsOverride,
+      unitTalentOverride: priors.unitTalentOverride,
       historicalPositionTalentWeight: activeConfig.ratingFormula.historicalPositionTalentWeight,
       preseasonPositionTalentWeight: activeConfig.ratingFormula.preseasonPositionTalentWeight,
       talentRampWeeks: activeConfig.ratingFormula.talentRampWeeks,
-      coachInfluence: activeConfig.coachInfluence,
-      coaches: coachRows || [],
-      returningProduction
+      returningProduction: priors.returningProduction
     }
   );
 
@@ -413,7 +545,15 @@ async function calculateRatings(season: number) {
     await upsertRows(supabase, 'ratings', rows, 'season,team');
   }
 
-  return { season, status: 'success', count: rows.length, coachDiagnostics };
+  return {
+    season,
+    status: 'success',
+    engine: 'v2-ridge-vot-zero-on3',
+    ridgeLambda: V2_RIDGE_LAMBDA,
+    coachVotCount: Object.keys(priors.coachVot).length,
+    unitPriorsCount: Object.keys(priors.unitPriors).length,
+    count: rows.length
+  };
 }
 
 function buildCoachDiagnostics(
@@ -445,51 +585,87 @@ function buildCoachDiagnostics(
 async function generatePredictions(season: number) {
   const supabase = getServiceSupabase();
   const cfbd = new CfbdClient();
-  const ratings = await loadRatings(season);
-  const config = await loadActiveModelConfig();
-  const lineMap = await buildVegasLineMap(cfbd, season);
+  const [ratings, priors, lineMap, gamesResult] = await Promise.all([
+    loadRatings(season),
+    loadV2SeasonPriors(season),
+    buildVegasLineMap(cfbd, season),
+    supabase.from('games').select('*').eq('season', season).order('week', { ascending: true })
+  ]);
+  if (gamesResult.error) throw gamesResult.error;
+  const games = gamesResult.data || [];
 
-  const { data: games, error } = await supabase
-    .from('games')
-    .select('*')
-    .eq('season', season)
-    .order('week', { ascending: true });
-  if (error) throw error;
-
-  const rows = dedupeRowsByConflictKey((games || [])
+  const rows = dedupeRowsByConflictKey(games
     .map((game) => {
-      const home = ratings.get(String(game.home_team));
-      const away = ratings.get(String(game.away_team));
+      const homeTeam = String(game.home_team);
+      const awayTeam = String(game.away_team);
+      const home = ratings.get(homeTeam);
+      const away = ratings.get(awayTeam);
       if (!home || !away) return null;
 
-      const prediction = predictGame(home, away, config.weights, config.calibration, {
-        neutralSite: Boolean(game.neutral_site)
-      });
-      const vegasHomeSpread = lineMap.get(makeLineKey(game.season, game.season_type, game.week, game.home_team, game.away_team)) ?? null;
+      const adv = calculateMatchupAdvantages(home, away);
+      const hU = priors.unitPriors[homeTeam];
+      const aU = priors.unitPriors[awayTeam];
+      const hV = priors.coachVotRaw[homeTeam];
+      const aV = priors.coachVotRaw[awayTeam];
+      const hRp = priors.returningProduction[homeTeam];
+      const aRp = priors.returningProduction[awayTeam];
+      const modelWeek = Number(game.model_week ?? game.week);
+      const ml = predictMlGame(buildMlFeaturesFromRatings({
+        home,
+        away,
+        neutralSite: Boolean(game.neutral_site),
+        week: modelWeek,
+        passAdv: adv.passAdv,
+        rushAdv: adv.rushAdv,
+        overallAdv: adv.overallAdv,
+        unitPassOffDiff: (hU?.pass_off_unit ?? 75) - (aU?.pass_off_unit ?? 75),
+        unitRushOffDiff: (hU?.rush_off_unit ?? 75) - (aU?.rush_off_unit ?? 75),
+        unitPassDefDiff: (hU?.pass_def_unit ?? 75) - (aU?.pass_def_unit ?? 75),
+        unitRushDefDiff: (hU?.rush_def_unit ?? 75) - (aU?.rush_def_unit ?? 75),
+        unitCompositeDiff: (hU?.composite_unit ?? 75) - (aU?.composite_unit ?? 75),
+        qbDiff: (hU?.qb ?? 75) - (aU?.qb ?? 75),
+        olDiff: (hU?.ol ?? 75) - (aU?.ol ?? 75),
+        dlDiff: (hU?.dl ?? 75) - (aU?.dl ?? 75),
+        wrDiff: (hU?.wr ?? 75) - (aU?.wr ?? 75),
+        cbDiff: (hU?.cb ?? 75) - (aU?.cb ?? 75),
+        lbDiff: (hU?.lb ?? 75) - (aU?.lb ?? 75),
+        offRetDiff: (hRp?.percent_ppa ?? hRp?.off_ret ?? 0.5) - (aRp?.percent_ppa ?? aRp?.off_ret ?? 0.5),
+        defRetDiff: (hRp?.def_ret ?? 0.5) - (aRp?.def_ret ?? 0.5),
+        hcNetVotDiff: (hV?.hc_net_vot ?? 0) - (aV?.hc_net_vot ?? 0),
+        offCoachVotDiff: (hV?.off_coach_vot ?? 0) - (aV?.off_coach_vot ?? 0),
+        defCoachVotDiff: (hV?.def_coach_vot ?? 0) - (aV?.def_coach_vot ?? 0),
+        gamesPlayedDiff: (home.games ?? 0) - (away.games ?? 0),
+        serviceAcademyDiff: (isServiceAcademy(homeTeam) ? 1 : 0) - (isServiceAcademy(awayTeam) ? 1 : 0)
+      }));
+
+      const favorite = ml.mlHomeMargin >= 0 ? homeTeam : awayTeam;
+      const vegasHomeSpread = lineMap.get(makeLineKey(game.season, game.season_type, game.week, homeTeam, awayTeam)) ?? null;
       const modelVegasDiff = vegasHomeSpread === null
         ? null
-        : Math.abs(prediction.modelSpreadLine - vegasHomeSpread);
+        : ml.mlHomeSpread - vegasHomeSpread;
       const actualHomeMargin = game.home_points != null && game.away_points != null
         ? Number(game.home_points) - Number(game.away_points)
         : null;
       const vegasGrade = vegasHomeSpread !== null && actualHomeMargin !== null
-        ? gradeModelVsVegas(game.home_team, game.away_team, vegasHomeSpread, prediction.modelSpreadLine, actualHomeMargin)
+        ? gradeModelVsVegas(homeTeam, awayTeam, vegasHomeSpread, ml.mlHomeSpread, actualHomeMargin)
         : { pick: '', result: '', atsMargin: null };
 
       return {
         season: game.season,
         week: game.week,
-        home_team: game.home_team,
-        away_team: game.away_team,
-        model_spread: prediction.modelSpread,
-        model_home_margin: prediction.modelHomeMargin,
-        predicted_favorite: prediction.predictedFavorite,
-        predicted_margin: prediction.predictedMargin,
-        pass_adv: prediction.passAdv,
-        rush_adv: prediction.rushAdv,
-        overall_adv: prediction.overallAdv,
-        composite_adv: prediction.compositeAdv,
-        vegas_spread: vegasHomeSpread === null ? null : formatVegasSpread(game.home_team, game.away_team, vegasHomeSpread),
+        home_team: homeTeam,
+        away_team: awayTeam,
+        model_spread: ml.mlHomeMargin === 0 ? "Pick'em" : formatModelSpread(favorite, Math.abs(ml.mlHomeMargin)),
+        model_home_margin: ml.mlHomeMargin,
+        predicted_favorite: favorite,
+        predicted_margin: Math.abs(ml.mlHomeMargin),
+        ml_home_margin: round4(ml.mlHomeMarginRaw),
+        ml_win_prob_home: round4(ml.mlWinProbHome),
+        pass_adv: adv.passAdv,
+        rush_adv: adv.rushAdv,
+        overall_adv: adv.overallAdv,
+        composite_adv: adv.compositeAdv,
+        vegas_spread: vegasHomeSpread === null ? null : formatVegasSpread(homeTeam, awayTeam, vegasHomeSpread),
         model_vegas_diff: modelVegasDiff === null ? null : round2(modelVegasDiff),
         model_vegas_pick: vegasGrade.pick,
         updated_at: new Date().toISOString()
@@ -503,7 +679,7 @@ async function generatePredictions(season: number) {
     await upsertRows(supabase, 'predictions', rows, 'season,week,home_team,away_team');
   }
 
-  return { season, status: 'success', count: rows.length };
+  return { season, status: 'success', engine: 'v2-antisym-elasticnet', count: rows.length };
 }
 
 async function runBacktest(season: number, optimize = true) {
@@ -519,14 +695,70 @@ async function runBacktest(season: number, optimize = true) {
     ? { weights: optimizerRows.best.weights, calibration: optimizerRows.best.calibration }
     : await loadActiveModelConfig();
 
-  const activeConfig = await loadActiveModelConfig();
+  const [activeConfig, priors] = await Promise.all([
+    loadActiveModelConfig(),
+    loadV2SeasonPriors(season)
+  ]);
   const games = await buildRatedGamesForSeason(season, {
     dynamicRatings: true,
     ratingFormula: activeConfig.ratingFormula,
     coachInfluence: activeConfig.coachInfluence
   });
 
-  const rawEvaluated = evaluateRatedGames(games, config.weights, config.calibration).games;
+  const rawEvaluated: EvaluatedGame[] = games.map((game) => {
+    const adv = calculateMatchupAdvantages(game.home, game.away);
+    const hU = priors.unitPriors[game.homeTeam];
+    const aU = priors.unitPriors[game.awayTeam];
+    const hV = priors.coachVotRaw[game.homeTeam];
+    const aV = priors.coachVotRaw[game.awayTeam];
+    const hRp = priors.returningProduction[game.homeTeam];
+    const aRp = priors.returningProduction[game.awayTeam];
+    const ml = predictMlGame(buildMlFeaturesFromRatings({
+      home: game.home,
+      away: game.away,
+      neutralSite: Boolean(game.neutralSite),
+      week: game.week,
+      passAdv: adv.passAdv,
+      rushAdv: adv.rushAdv,
+      overallAdv: adv.overallAdv,
+      unitPassOffDiff: (hU?.pass_off_unit ?? 75) - (aU?.pass_off_unit ?? 75),
+      unitRushOffDiff: (hU?.rush_off_unit ?? 75) - (aU?.rush_off_unit ?? 75),
+      unitPassDefDiff: (hU?.pass_def_unit ?? 75) - (aU?.pass_def_unit ?? 75),
+      unitRushDefDiff: (hU?.rush_def_unit ?? 75) - (aU?.rush_def_unit ?? 75),
+      unitCompositeDiff: (hU?.composite_unit ?? 75) - (aU?.composite_unit ?? 75),
+      qbDiff: (hU?.qb ?? 75) - (aU?.qb ?? 75),
+      olDiff: (hU?.ol ?? 75) - (aU?.ol ?? 75),
+      dlDiff: (hU?.dl ?? 75) - (aU?.dl ?? 75),
+      wrDiff: (hU?.wr ?? 75) - (aU?.wr ?? 75),
+      cbDiff: (hU?.cb ?? 75) - (aU?.cb ?? 75),
+      lbDiff: (hU?.lb ?? 75) - (aU?.lb ?? 75),
+      offRetDiff: (hRp?.percent_ppa ?? hRp?.off_ret ?? 0.5) - (aRp?.percent_ppa ?? aRp?.off_ret ?? 0.5),
+      defRetDiff: (hRp?.def_ret ?? 0.5) - (aRp?.def_ret ?? 0.5),
+      hcNetVotDiff: (hV?.hc_net_vot ?? 0) - (aV?.hc_net_vot ?? 0),
+      offCoachVotDiff: (hV?.off_coach_vot ?? 0) - (aV?.off_coach_vot ?? 0),
+      defCoachVotDiff: (hV?.def_coach_vot ?? 0) - (aV?.def_coach_vot ?? 0),
+      gamesPlayedDiff: (game.home.games ?? 0) - (game.away.games ?? 0),
+      serviceAcademyDiff: (isServiceAcademy(game.homeTeam) ? 1 : 0) - (isServiceAcademy(game.awayTeam) ? 1 : 0)
+    }));
+    const actualHomeMargin = game.homePoints - game.awayPoints;
+    const actualWinner = actualHomeMargin > 0 ? game.homeTeam : actualHomeMargin < 0 ? game.awayTeam : 'TIE';
+    const predictedWinner = ml.mlHomeMargin > 0 ? game.homeTeam : ml.mlHomeMargin < 0 ? game.awayTeam : 'TIE';
+    const modelHomeSpread = round2(-ml.mlHomeMarginRaw);
+    return {
+      ...game,
+      modelHomeMargin: round4(ml.mlHomeMarginRaw),
+      predictedWinner,
+      predictedMargin: Math.abs(ml.mlHomeMargin),
+      actualHomeMargin,
+      actualWinner,
+      actualWinMargin: Math.abs(actualHomeMargin),
+      marginError: round2(Math.abs(ml.mlHomeMarginRaw - actualHomeMargin)),
+      pickCorrect: predictedWinner === actualWinner,
+      modelHomeSpread,
+      modelVegasDiff: game.vegasHomeSpread === null ? null : round2(modelHomeSpread - game.vegasHomeSpread),
+      mlWinProbHome: round4(ml.mlWinProbHome)
+    } as EvaluatedGame & { mlWinProbHome: number };
+  });
   const evaluated = dedupeRowsByConflictKey(rawEvaluated, ['season', 'week', 'homeTeam', 'awayTeam']);
   const gameRows = evaluated.map(mapBacktestGameRow);
   const summaryRows = dedupeRowsByConflictKey(buildBacktestSummaryRows(season, evaluated), ['season', 'week']);
@@ -1186,10 +1418,10 @@ async function fetchSeasonFbsTeamSet(season: number) {
 async function buildWeeklyRatingMaps(
   season: number,
   ratingFormula: RatingFormula,
-  coachInfluence: CoachInfluence,
+  _coachInfluence: CoachInfluence,
   ratingWeeks?: number[]
 ) {
-  const { rawStats, rosterRows, coachRows, talentScores, returningProduction } = await getWeeklyRatingSource(season);
+  const { rawStats, priors } = await getWeeklyRatingSource(season);
 
   const allowedWeeks = ratingWeeks?.length ? new Set(ratingWeeks.map(Number)) : null;
   const weeks = [...new Set(rawStats.filter((row) => row.season === season).map((row) => row.week))]
@@ -1204,20 +1436,23 @@ async function buildWeeklyRatingMaps(
       row.season < season || (row.season === season && row.week < week)
     );
 
-    const ratings = calculateTeamRatings(availableStats, talentScores, {
+    const ratings = calculateTeamRatings(availableStats, priors.talentScores, {
       season,
       recencyWeight: ratingFormula.recencyWeight,
       iterations: 20,
       talentWeight: ratingFormula.talentWeight,
-      requireTalent: season >= 2026,
-      rosterPlayers: rosterRows,
+      requireTalent: season >= 2026 && Object.keys(priors.talentScores).length > 0,
+      useRidge: true,
+      ridgeLambda: V2_RIDGE_LAMBDA,
+      coachVot: priors.coachVot,
+      coachVotScale: V2_COACH_VOT_SCALE,
+      positionRatingsOverride: priors.positionRatingsOverride,
+      unitTalentOverride: priors.unitTalentOverride,
       historicalPositionTalentWeight: ratingFormula.historicalPositionTalentWeight,
       preseasonPositionTalentWeight: ratingFormula.preseasonPositionTalentWeight,
       talentRampWeeks: ratingFormula.talentRampWeeks,
       ratingEvaluationWeek: week,
-      coachInfluence,
-      coaches: coachRows,
-      returningProduction
+      returningProduction: priors.returningProduction
     });
 
     if (ratings.length) {
@@ -1247,7 +1482,6 @@ async function getWeeklyRatingSource(season: number) {
 async function loadWeeklyRatingSource(season: number): Promise<WeeklyRatingSource> {
   const supabase = getServiceSupabase();
   const statRows: any[] = [];
-  const rosterRows: any[] = [];
   const pageSize = 1000;
 
   for (let from = 0; ; from += pageSize) {
@@ -1265,46 +1499,11 @@ async function loadWeeklyRatingSource(season: number): Promise<WeeklyRatingSourc
     if (!data || data.length < pageSize) break;
   }
 
-  for (let from = 0; ; from += pageSize) {
-    const { data, error } = await supabase
-      .from('roster_players')
-      .select('season,team,player_name,position,rating,source')
-      .eq('season', season)
-      .order('team', { ascending: true })
-      .order('player_name', { ascending: true })
-      .order('id', { ascending: true })
-      .range(from, from + pageSize - 1);
-    if (error) throw error;
-    rosterRows.push(...(data || []));
-    if (!data || data.length < pageSize) break;
-  }
-
-  const { data: coachRows, error: coachError } = await supabase
-    .from('coach_configs')
-    .select('team,coach_name,hire_year,offense_rating,defense_rating,development_rating');
-  if (coachError) throw coachError;
-
-  const { data: rpRows, error: rpError } = await supabase
-    .from('returning_production')
-    .select('team,ret_prod,off_ret,def_ret')
-    .eq('season', season);
-  if (rpError) throw rpError;
-
-  const returningProduction: Record<string, { ret_prod: number; off_ret: number; def_ret: number }> = {};
-  for (const row of rpRows || []) {
-    returningProduction[row.team] = {
-      ret_prod: row.ret_prod,
-      off_ret:  row.off_ret,
-      def_ret:  row.def_ret
-    };
-  }
+  const priors = await loadV2SeasonPriors(season);
 
   return {
-    rawStats:            statRows.map(mapRawStatRow),
-    rosterRows,
-    coachRows:           coachRows || [],
-    talentScores:        buildTalentScores(rosterRows, season),
-    returningProduction
+    rawStats: statRows.map(mapRawStatRow),
+    priors
   };
 }
 
@@ -1408,6 +1607,21 @@ async function loadActiveModelConfig(): Promise<{
 
 async function buildVegasLineMap(cfbd: CfbdClient, season: number) {
   const map = new Map<string, number>();
+  // Prefer persisted Supabase vegas_lines (zero local cache / API dependency when seeded).
+  const supabase = getServiceSupabase();
+  const { data: storedLines, error: storedError } = await supabase
+    .from('vegas_lines')
+    .select('season,season_type,week,home_team,away_team,spread')
+    .eq('season', season);
+  if (!storedError && storedLines?.length) {
+    for (const row of storedLines) {
+      const spread = numberOrNull(row.spread);
+      if (spread === null || !row.home_team || !row.away_team || !row.week) continue;
+      map.set(makeLineKey(season, row.season_type, Number(row.week), String(row.home_team), String(row.away_team)), spread);
+    }
+    if (map.size > 0) return map;
+  }
+
   for (const seasonType of ['regular', 'postseason'] as const) {
     const lines = await cfbd.getBettingLines(season, seasonType);
     for (const game of lines) {
@@ -1481,6 +1695,24 @@ function mapBacktestGameRow(game: EvaluatedGame) {
     predicted_favorite:     game.predictedWinner,
     predicted_margin:       game.predictedMargin,
     model_home_margin:      game.modelHomeMargin,
+    ml_home_margin:         game.modelHomeMargin,
+    ml_win_prob_home:       (game as EvaluatedGame & { mlWinProbHome?: number }).mlWinProbHome ?? null,
+    home_composite:         round2(game.home.composite),
+    away_composite:         round2(game.away.composite),
+    home_off:               round2(game.home.offRating),
+    home_def:               round2(game.home.defRating),
+    home_rush_off:          round2(game.home.rushOff),
+    home_rush_def:          round2(game.home.rushDef),
+    home_pass_off:          round2(game.home.passOff),
+    home_pass_def:          round2(game.home.passDef),
+    away_off:               round2(game.away.offRating),
+    away_def:               round2(game.away.defRating),
+    away_rush_off:          round2(game.away.rushOff),
+    away_rush_def:          round2(game.away.rushDef),
+    away_pass_off:          round2(game.away.passOff),
+    away_pass_def:          round2(game.away.passDef),
+    home_games_used:        game.home.games ?? null,
+    away_games_used:        game.away.games ?? null,
     actual_winner:          game.actualWinner,
     actual_win_margin:      game.actualWinMargin,
     margin_error:           game.marginError,
@@ -1554,6 +1786,10 @@ function buildSummaryRow(season: string, week: string, games: EvaluatedGame[]) {
 
 function round2(value: number) {
   return Math.round(value * 100) / 100;
+}
+
+function round4(value: number) {
+  return Math.round(value * 10000) / 10000;
 }
 
 function ratingDelta(nextValue: unknown, previousValue: unknown) {

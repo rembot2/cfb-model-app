@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getPublicSupabase } from '@/lib/db/client';
-import { DEFAULT_CALIBRATION, DEFAULT_WEIGHTS, formatModelSpread, predictGame } from '@/lib/model/predict';
+import { DEFAULT_CALIBRATION, DEFAULT_WEIGHTS, calculateMatchupAdvantages, formatModelSpread, predictGame } from '@/lib/model/predict';
+import { buildMlFeaturesFromRatings, predictMlGame } from '@/lib/model/ml-predict';
+import { isServiceAcademy } from '@/lib/model/coach-vot';
 import { roundToHalf } from '@/lib/model/math';
 import { projectMatchupScore, type TeamSeasonScoring } from '@/lib/model/score-projection';
 import {
@@ -29,7 +31,7 @@ export async function POST(request: NextRequest) {
 
   try {
     const supabase = getPublicSupabase();
-    const [ratingsResult, configResult, coachesResult, historyResult, mlResult] = await Promise.all([
+    const [ratingsResult, configResult, coachesResult, historyResult, mlResult, unitResult, votResult, rpResult] = await Promise.all([
       supabase
         .from('ratings')
         .select('*')
@@ -58,30 +60,28 @@ export async function POST(request: NextRequest) {
         .eq('season', season)
         .eq('home_team', site === 'teamB' ? teamB : teamA)
         .eq('away_team', site === 'teamB' ? teamA : teamB)
-        .maybeSingle()
+        .maybeSingle(),
+      supabase
+        .from('team_unit_priors')
+        .select('*')
+        .eq('season', season)
+        .in('team', [teamA, teamB]),
+      supabase
+        .from('coach_vot_ratings')
+        .select('*')
+        .eq('season', season)
+        .in('team', [teamA, teamB]),
+      supabase
+        .from('returning_production')
+        .select('team,percent_ppa,off_ret,def_ret')
+        .eq('season', season)
+        .in('team', [teamA, teamB])
     ]);
     
     if (ratingsResult.error) throw ratingsResult.error;
     if (configResult.error) throw configResult.error;
     if (coachesResult.error) throw coachesResult.error;
     if (mlResult.error) throw mlResult.error;
-    // Round to the nearest half point immediately: every spread shown to the
-    // user (ML or formula) must land on a .0/.5 line, and every number
-    // derived from this margin (score, win %, edges) must derive from the
-    // SAME rounded value so the page never shows two models' numbers mixed
-    // together as if they were one prediction.
-    const rawMlHomeMargin = site === 'neutral' ? null : mlResult.data?.ml_home_margin;
-    const mlHomeMargin = rawMlHomeMargin != null && Number.isFinite(Number(rawMlHomeMargin))
-      ? roundToHalf(Number(rawMlHomeMargin))
-      : null;
-    const mlWinProbHome = site === 'neutral' ? null : (mlResult.data?.ml_win_prob_home ?? null);
-    const mlTeamAMargin = mlHomeMargin !== null
-      ? (site === 'teamB' ? -mlHomeMargin : mlHomeMargin)
-      : null;
-    // True only when the ML row actually matches this exact site selection —
-    // i.e. this is the real scheduled matchup, not a hypothetical flip. Used
-    // to label the result so a jump between sites is explained, not hidden.
-    const isRealMatchupMl = mlHomeMargin !== null;
 
     const ratings = new Map((ratingsResult.data ?? []).map(row => [String(row.team), mapRating(row)]));
     const ratingA = ratings.get(teamA);
@@ -93,10 +93,58 @@ export async function POST(request: NextRequest) {
     const config = mapConfig(configResult.data);
     const homeRating = site === 'teamB' ? ratingB : ratingA;
     const awayRating = site === 'teamB' ? ratingA : ratingB;
+    const homeTeam = homeRating.team;
+    const awayTeam = awayRating.team;
     const calibration = site === 'neutral'
       ? { ...config.calibration, homeField: 0 }
       : config.calibration;
     const prediction = predictGame(homeRating, awayRating, config.weights, calibration);
+    const adv = calculateMatchupAdvantages(homeRating, awayRating);
+
+    // Live v2 anti-symmetric ElasticNet prediction directly from Supabase (works for ANY matchup & neutral site!)
+    const unitMap = new Map((unitResult.data ?? []).map(r => [String(r.team), r]));
+    const votMap = new Map((votResult.data ?? []).map(r => [String(r.team), r]));
+    const rpMap = new Map((rpResult.data ?? []).map(r => [String(r.team), r]));
+    const hU = unitMap.get(homeTeam), aU = unitMap.get(awayTeam);
+    const hV = votMap.get(homeTeam), aV = votMap.get(awayTeam);
+    const hRp = rpMap.get(homeTeam), aRp = rpMap.get(awayTeam);
+    const liveMl = predictMlGame(buildMlFeaturesFromRatings({
+      home: homeRating,
+      away: awayRating,
+      neutralSite: site === 'neutral',
+      week: 12,
+      passAdv: adv.passAdv,
+      rushAdv: adv.rushAdv,
+      overallAdv: adv.overallAdv,
+      unitPassOffDiff: Number(hU?.pass_off_unit ?? 75) - Number(aU?.pass_off_unit ?? 75),
+      unitRushOffDiff: Number(hU?.rush_off_unit ?? 75) - Number(aU?.rush_off_unit ?? 75),
+      unitPassDefDiff: Number(hU?.pass_def_unit ?? 75) - Number(aU?.pass_def_unit ?? 75),
+      unitRushDefDiff: Number(hU?.rush_def_unit ?? 75) - Number(aU?.rush_def_unit ?? 75),
+      unitCompositeDiff: Number(hU?.composite_unit ?? 75) - Number(aU?.composite_unit ?? 75),
+      qbDiff: Number(hU?.qb ?? 75) - Number(aU?.qb ?? 75),
+      olDiff: Number(hU?.ol ?? 75) - Number(aU?.ol ?? 75),
+      dlDiff: Number(hU?.dl ?? 75) - Number(aU?.dl ?? 75),
+      wrDiff: Number(hU?.wr ?? 75) - Number(aU?.wr ?? 75),
+      cbDiff: Number(hU?.cb ?? 75) - Number(aU?.cb ?? 75),
+      lbDiff: Number(hU?.lb ?? 75) - Number(aU?.lb ?? 75),
+      offRetDiff: Number(hRp?.percent_ppa ?? hRp?.off_ret ?? 0.5) - Number(aRp?.percent_ppa ?? aRp?.off_ret ?? 0.5),
+      defRetDiff: Number(hRp?.def_ret ?? 0.5) - Number(aRp?.def_ret ?? 0.5),
+      hcNetVotDiff: Number(hV?.hc_net_vot ?? 0) - Number(aV?.hc_net_vot ?? 0),
+      offCoachVotDiff: Number(hV?.off_coach_vot ?? 0) - Number(aV?.off_coach_vot ?? 0),
+      defCoachVotDiff: Number(hV?.def_coach_vot ?? 0) - Number(aV?.def_coach_vot ?? 0),
+      serviceAcademyDiff: (isServiceAcademy(homeTeam) ? 1 : 0) - (isServiceAcademy(awayTeam) ? 1 : 0)
+    }));
+
+    const storedMlMargin = site === 'neutral' ? null : mlResult.data?.ml_home_margin;
+    const mlHomeMargin = storedMlMargin != null && Number.isFinite(Number(storedMlMargin))
+      ? roundToHalf(Number(storedMlMargin))
+      : liveMl.mlHomeMargin;
+    const mlWinProbHome = storedMlMargin != null && mlResult.data?.ml_win_prob_home != null
+      ? Number(mlResult.data.ml_win_prob_home)
+      : liveMl.mlWinProbHome;
+    const mlTeamAMargin = site === 'teamB' ? -mlHomeMargin : mlHomeMargin;
+    const isRealMatchupMl = true;
+
     const formulaTeamAMargin = site === 'teamB'
       ? -prediction.modelHomeMargin
       : prediction.modelHomeMargin;

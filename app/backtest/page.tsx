@@ -13,10 +13,10 @@ export default async function BacktestPage({ searchParams }: { searchParams?: { 
     <>
       <header className="page-hero">
         <div>
-          <div className="eyebrow">Validation</div>
+          <div className="eyebrow">Validation · v2 Zero-On3</div>
           <h2>Backtest performance report.</h2>
           <p className="page-subtitle">
-            Review the model by season, week, margin error, and market-edge results. The total row is recalculated from game-level predictions.
+            Review the anti-symmetric ElasticNet v2 model by season, week, margin error, and push-excluded Vegas ATS results. Totals are recalculated directly from game-level predictions.
           </p>
         </div>
         <div className="page-hero-actions">

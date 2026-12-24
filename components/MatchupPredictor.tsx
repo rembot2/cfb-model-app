@@ -188,15 +188,9 @@ function PredictionResult({ result }: { result: PredictionResponse }) {
 
   return (
     <div className="predictor-results">
-      {!prediction.isRealMatchupMl ? (
-        <p className="status-text predictor-note">
-          Hypothetical site — no ML data exists for this direction, so this is the formula-only projection ({fmt(prediction.homeFieldPoints)} pt home field applied).
-        </p>
-      ) : (
-        <p className="status-text predictor-note">
-          This site matches the actual scheduled matchup, so the headline number is the trained ML model's prediction, not the formula.
-        </p>
-      )}
+      <p className="status-text predictor-note">
+        Projected with the live <strong>v2 Anti-Symmetric ElasticNet</strong> (Zero-On3 Ridge efficiency, HC/OC/DC VOT, and custom 9-position unit priors). Neutral-site projections satisfy exact symmetry.
+      </p>
       <section className="grid kpi-grid predictor-kpis">
         <Kpi
           label="Projected Spread"

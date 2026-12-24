@@ -163,6 +163,7 @@ export type PlayerEngineSeasonContext = {
 
 export type SkillPlayerDetail = {
   name: string;
+  cfbdId?: string | null;
   team: string;
   position: EnginePositionGroup;
   priorSchools: string[];
@@ -183,11 +184,29 @@ export type EngineUnitRatings = {
   passDef: number;
 };
 
+export type PlayerDepthRecord = {
+  season: number;
+  team: string;
+  playerName: string;
+  cfbdId: string | null;
+  position: EnginePositionGroup;
+  classYear: number | null;
+  rating: number;
+  weightedVol: number;
+  priorZ: number;
+  prodZ: number | null;
+  isTransfer: boolean;
+  prevTeam: string | null;
+  depthRank: number;
+};
+
 export type PlayerEngineResult = {
   season: number;
   ratingsByTeam: Record<string, EnginePositionRatings>;
   /** v3.6: standardized unit-level talent ratings matched to FBS unit spread. */
   unitRatingsByTeam: Record<string, EngineUnitRatings>;
+  /** Phase 5: top projected depth-chart players per team/position for UI display & Supabase player_ratings. */
+  depthChartPlayers: PlayerDepthRecord[];
   qbLeaderboard: SkillPlayerDetail[];
   rbLeaderboard: SkillPlayerDetail[];
   wrLeaderboard: SkillPlayerDetail[];
@@ -1213,6 +1232,7 @@ export function buildPlayerEngineRatings(inputs: PlayerEngineInputs): PlayerEngi
 
         details.push({
           name: p.name,
+          cfbdId: p.cfbd_id ?? null,
           team,
           position: pos,
           priorSchools: [...priorSchools],
@@ -1400,10 +1420,54 @@ export function buildPlayerEngineRatings(inputs: PlayerEngineInputs): PlayerEngi
     return allTop;
   };
 
+  // Build top depth-chart player rows per team/position (UI showcase + Supabase player_ratings)
+  const depthCaps: Partial<Record<EnginePositionGroup, number>> = {
+    QB: 2, RB: 3, WR: 5, TE: 2, DL: 6, LB: 5, CB: 5, S: 3
+  };
+  const depthChartPlayers: PlayerDepthRecord[] = [];
+  for (const pos of [...SKILL_GROUPS, ...DEF_GROUPS]) {
+    const cap = depthCaps[pos] ?? 2;
+    const pool: SkillPlayerDetail[] = [];
+    for (const team of teams) {
+      const list = detailsByTeamPos.get(team)?.[pos] || [];
+      pool.push(...list.slice(0, cap));
+    }
+    const vals = pool.map((p) => p.playerZ);
+    const m = mean(vals);
+    const s = stdDev(vals);
+    const ratingByKey = new Map<SkillPlayerDetail, number>();
+    for (const p of pool) {
+      const z = (p.playerZ - m) / s;
+      ratingByKey.set(p, zToUnitRating(z, pos, inputs.ratingStdOverride));
+    }
+    for (const team of teams) {
+      const list = (detailsByTeamPos.get(team)?.[pos] || []).slice(0, cap);
+      list.forEach((p, idx) => {
+        const prevTeam = p.isTransfer ? (p.priorSchools.find((sc) => sc !== team) ?? p.priorSchools[0] ?? null) : null;
+        depthChartPlayers.push({
+          season: targetSeason,
+          team,
+          playerName: p.name,
+          cfbdId: p.cfbdId ?? null,
+          position: pos,
+          classYear: p.year,
+          rating: pos === 'QB' && idx === 0 ? ratingsByTeam[team].QB : (ratingByKey.get(p) ?? 75),
+          weightedVol: p.weightedPlays,
+          priorZ: p.priorZ,
+          prodZ: p.prodZ,
+          isTransfer: p.isTransfer,
+          prevTeam,
+          depthRank: idx + 1
+        });
+      });
+    }
+  }
+
   return {
     season: targetSeason,
     ratingsByTeam,
     unitRatingsByTeam,
+    depthChartPlayers,
     qbLeaderboard: buildLeaderboard('QB', true),
     rbLeaderboard: buildLeaderboard('RB'),
     wrLeaderboard: buildLeaderboard('WR'),

@@ -8,18 +8,23 @@ export const metadata = {
 const pillars = [
   {
     number: '01',
-    title: 'Roster Talent',
-    text: 'Depth charts matter. The model builds team-level position group ratings from player talent and gives more influence to the players most likely to shape Saturdays.'
+    title: 'Weighted Ridge Efficiency',
+    text: 'Every game runs through a simultaneous opponent-adjustment solver (λ = 2.0) blending PPA (50%), Success Rate (30%), and Pts/Drive (20%) with rush and pass splits.'
   },
   {
     number: '02',
-    title: 'On-Field Performance',
-    text: 'As a season develops, game results, efficiency, opponent context, and team tendencies help the ratings respond to what is actually happening on the field.'
+    title: 'Objective Coaching VOT',
+    text: 'Head coaches, offensive coordinators, and defensive coordinators are graded strictly point-in-time on efficiency over roster talent across 1,062 Wikipedia + CFBD team-seasons.'
   },
   {
     number: '03',
-    title: 'Coaching Analysis',
-    text: 'Coaching is treated as context, not magic. The model accounts for offensive and defensive influence, development, and the timing of a coach’s tenure.'
+    title: 'Zero-On3 Player Engine',
+    text: 'A custom 9-position Bayesian engine (QB–S) built purely from CFBD counting stats, PPA, usage, transfers, OL continuity, and recruiting priors — no third-party hype ratings.'
+  },
+  {
+    number: '04',
+    title: 'Anti-Symmetric ElasticNet',
+    text: 'Spreads and win probabilities come from 15 regularized, zero-intercept linear weights guaranteeing exact neutral-site symmetry and calibrated win probabilities.'
   }
 ];
 

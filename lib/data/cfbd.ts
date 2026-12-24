@@ -66,6 +66,13 @@ export type CfbdCoach = {
   seasons?: CfbdCoachSeason[];
 };
 
+export type CfbdTalent = {
+  year: number;
+  team?: string;
+  school?: string;
+  talent: number;
+};
+
 export class CfbdClient {
   private readonly apiKey: string;
   private readonly baseUrl: string;
@@ -107,6 +114,40 @@ export class CfbdClient {
 
   async getCoaches(year: number) {
     return this.request<CfbdCoach[]>(`/coaches?year=${year}`);
+  }
+
+  async getTalent(year?: number) {
+    const path = year ? `/talent?year=${year}` : '/talent';
+    return this.request<CfbdTalent[]>(path);
+  }
+
+  async getRoster(year: number) {
+    return this.request<any[]>(`/roster?year=${year}`);
+  }
+
+  async getRecruitingPlayers(year: number) {
+    return this.request<any[]>(`/recruiting/players?year=${year}`);
+  }
+
+  async getPlayerPpaSeason(year: number) {
+    return this.request<any[]>(`/ppa/players/season?year=${year}`);
+  }
+
+  async getPlayerUsageSeason(year: number) {
+    return this.request<any[]>(`/player/usage?year=${year}`);
+  }
+
+  async getPlayerSeasonStats(year: number, category?: string) {
+    const cat = category ? `&category=${encodeURIComponent(category)}` : '';
+    return this.request<any[]>(`/stats/player/season?year=${year}${cat}`);
+  }
+
+  async getReturningProduction(year: number) {
+    return this.request<any[]>(`/player/returning?year=${year}`);
+  }
+
+  async getAdvancedSeasonStats(year: number) {
+    return this.request<any[]>(`/stats/season/advanced?year=${year}`);
   }
 
   async getSeasonGamesAndPostseason(year: number) {

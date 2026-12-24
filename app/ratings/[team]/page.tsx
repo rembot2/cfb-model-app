@@ -26,14 +26,12 @@ const positionRatings = [
   ['DL', 'dl_rating'],
   ['LB', 'lb_rating'],
   ['CB', 'cb_rating'],
-  ['S', 's_rating'],
-  ['K', 'k_rating'],
-  ['P', 'p_rating']
+  ['S', 's_rating']
 ] as const;
 
 export default async function TeamRatingPage({ params, searchParams }: TeamRatingPageProps) {
   const requestedSeason = Number(searchParams?.season);
-  const { row, rank, seasons, season, roster } = await fetchRatingTeam(
+  const { row, rank, seasons, season, roster, coachVot } = await fetchRatingTeam(
     Number.isFinite(requestedSeason) ? requestedSeason : undefined,
     params.team
   );
@@ -55,14 +53,17 @@ export default async function TeamRatingPage({ params, searchParams }: TeamRatin
     );
   }
 
+  const ocList = Array.isArray(coachVot?.oc_names) ? (coachVot.oc_names as string[]).join(' / ') : '';
+  const dcList = Array.isArray(coachVot?.dc_names) ? (coachVot.dc_names as string[]).join(' / ') : '';
+
   return (
     <>
       <header className="page-hero">
         <div>
-          <div className="eyebrow">Team Profile</div>
+          <div className="eyebrow">Team Profile · v2 Zero-On3</div>
           <h2>{team}</h2>
           <p className="page-subtitle">
-            {season} season{rank ? ` | National rank #${rank}` : ''}. Complete rating profile, matchup splits, position groups, and roster board.
+            {season} season{rank ? ` · National rank #${rank}` : ''}. Custom 9-position unit grades, point-in-time coaching VOT, and projected depth chart.
           </p>
         </div>
         <div className="page-hero-actions">
@@ -75,8 +76,8 @@ export default async function TeamRatingPage({ params, searchParams }: TeamRatin
       <section className="page-summary-grid">
         <SummaryTile label="Rank" value={rank ? `#${rank}` : '-'} detail={`${season ?? '-'} national board`} />
         <SummaryTile label="Pass Rate" value={fmtPct(row.pass_rate)} detail="Offensive tendency" />
-        <SummaryTile label="Best Unit" value={bestUnit(row)} detail="Highest position group" />
-        <SummaryTile label="Roster Players" value={String(roster.length)} detail="Loaded for profile" />
+        <SummaryTile label="Best Room" value={bestUnit(row)} detail="Highest custom unit" />
+        <SummaryTile label="Depth Chart" value={String(roster.length)} detail="Custom-rated players" />
       </section>
 
       <section className="rating-rings">
@@ -85,11 +86,28 @@ export default async function TeamRatingPage({ params, searchParams }: TeamRatin
         <RatingRing label="Defense" value={row.def_rating} delta={row.def_rating_delta} />
       </section>
 
+      {coachVot ? (
+        <section className="detail-section panel">
+          <div className="panel-header">
+            <div>
+              <h3>Coaching Staff — Objective VOT</h3>
+              <p className="page-subtitle">Strictly point-in-time Value Over Talent (Wikipedia + CFBD, service-academy adjusted).</p>
+            </div>
+          </div>
+          <div className="rating-card-grid">
+            <VotCard label="Head Coach" name={String(coachVot.hc_name ?? '-')} value={coachVot.hc_net_vot} sub={`Off ${fmtSigned(coachVot.hc_off_vot)} · Def ${fmtSigned(coachVot.hc_def_vot)}`} />
+            <VotCard label="Offensive Coord." name={ocList || 'HC / Unlisted'} value={coachVot.oc_off_vot} sub={`Unit Off ${fmtSigned(coachVot.off_coach_vot)}`} />
+            <VotCard label="Defensive Coord." name={dcList || 'HC / Unlisted'} value={coachVot.dc_def_vot} sub={`Unit Def ${fmtSigned(coachVot.def_coach_vot)}`} />
+            <VotCard label="Sample" name={`${fmt(coachVot.games_used)} wtd games`} value={null} sub="4-yr rolling window" />
+          </div>
+        </section>
+      ) : null}
+
       <section className="detail-section panel">
         <div className="panel-header">
           <div>
             <h3>Matchup Splits</h3>
-            <p className="page-subtitle">These are the ratings the game predictor uses for pass/rush edges.</p>
+            <p className="page-subtitle">Weighted Ridge efficiency blended with custom v3.6 unit priors.</p>
           </div>
         </div>
         <div className="rating-card-grid">
@@ -102,8 +120,8 @@ export default async function TeamRatingPage({ params, searchParams }: TeamRatin
       <section className="detail-section panel">
         <div className="panel-header">
           <div>
-            <h3>Position Groups + Roster</h3>
-            <p className="page-subtitle">Players are sorted by rating inside each position room.</p>
+            <h3>9 Custom Position Rooms + Projected Depth Chart</h3>
+            <p className="page-subtitle">Bayesian player ratings from CFBD counting stats, PPA, usage, transfers, and recruiting priors — zero On3.</p>
           </div>
         </div>
         <div className="position-roster-grid">
@@ -131,6 +149,21 @@ function SummaryTile({ label, value, detail }: { label: string; value: string; d
   );
 }
 
+function VotCard({ label, name, value, sub }: { label: string; name: string; value: unknown; sub: string }) {
+  const n = Number(value);
+  const cls = Number.isFinite(n) && value !== null ? (n >= 0 ? 'vot-pos' : 'vot-neg') : '';
+  return (
+    <div className="rating-detail-card">
+      <div>
+        <span>{label}</span>
+        {value !== null ? <strong className={cls}>{fmtSigned(value)}</strong> : <strong>{name}</strong>}
+      </div>
+      {value !== null ? <div className="v2-vot-name">{name}</div> : null}
+      <small className="muted">{sub}</small>
+    </div>
+  );
+}
+
 function PositionRosterCard({
   label,
   value,
@@ -152,11 +185,18 @@ function PositionRosterCard({
       <div className="position-player-list">
         {players.length ? players.map((player, index) => (
           <div key={`${player.player_name}-${index}`} className="position-player-row">
-            <span>{String(player.player_name ?? '')}</span>
+            <span className="v2-player-label">
+              {String(player.player_name ?? '')}
+              {player.is_transfer ? (
+                <em className="v2-tr-tag" title={player.prev_team ? `Transfer from ${player.prev_team}` : 'Transfer'}>
+                  TR
+                </em>
+              ) : null}
+            </span>
             <strong>{fmt(player.rating)}</strong>
           </div>
         )) : (
-          <div className="position-player-empty">No roster players loaded</div>
+          <div className="position-player-empty">Unit-level rating (no individual stat rows)</div>
         )}
       </div>
     </div>
@@ -213,6 +253,12 @@ function fmt(value: unknown) {
   return Number.isFinite(n) ? n.toFixed(2).replace(/\.00$/, '') : '';
 }
 
+function fmtSigned(value: unknown) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return '-';
+  return `${n >= 0 ? '+' : ''}${n.toFixed(2)}`;
+}
+
 function fmtPct(value: unknown) {
   const n = Number(value);
   if (!Number.isFinite(n)) return '-';
@@ -239,7 +285,5 @@ function normalizePosition(value: unknown) {
   if (['LB', 'ILB', 'OLB'].includes(position)) return 'LB';
   if (position === 'CB') return 'CB';
   if (['S', 'SAF'].includes(position)) return 'S';
-  if (['K', 'PK'].includes(position)) return 'K';
-  if (position === 'P') return 'P';
   return position;
 }

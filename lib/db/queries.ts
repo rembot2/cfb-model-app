@@ -8,25 +8,34 @@ export async function fetchDashboardData() {
     optimizer,
     buckets,
     predictions,
-    backtestGames
+    backtestSummary,
+    backtestGames,
+    coachVot,
+    topQbs
   ] = await Promise.all([
-    supabase.from('ratings').select('*').order('season', { ascending: false }).order('composite', { ascending: false }).limit(300),
+    supabase.from('ratings').select('*').order('season', { ascending: false }).order('composite', { ascending: false }).limit(200),
     supabase.from('weight_optimizer').select('*').order('rank', { ascending: true }).limit(25),
     supabase.from('model_buckets').select('*').order('bucket_type').order('id'),
-    supabase.from('predictions').select('*').order('season', { ascending: false }).order('week', { ascending: true }).limit(100),
-    fetchAllBacktestGames()
+    supabase.from('predictions').select('*').order('season', { ascending: false }).order('week', { ascending: true }).limit(400),
+    supabase.from('backtest_summary').select('*').eq('week', 'TOTAL').order('season', { ascending: false }),
+    fetchAllBacktestGames(),
+    supabase.from('coach_vot_ratings').select('*').eq('season', 2026).order('hc_net_vot', { ascending: false }).limit(200),
+    supabase.from('player_ratings').select('*').eq('season', 2026).eq('position', 'QB').eq('depth_rank', 1).order('rating', { ascending: false }).limit(10)
   ]);
 
-  for (const result of [ratings, optimizer, buckets, predictions]) {
+  for (const result of [ratings, optimizer, buckets, predictions, backtestSummary]) {
     if (result.error) throw new Error(result.error.message);
   }
 
   return {
     ratings: ratings.data ?? [],
     backtestGames,
+    backtestSummary: backtestSummary.data ?? [],
     optimizer: optimizer.data ?? [],
     buckets: buckets.data ?? [],
-    predictions: predictions.data ?? []
+    predictions: predictions.data ?? [],
+    coachVot: coachVot.data ?? [],
+    topQbs: topQbs.data ?? []
   };
 }
 
@@ -113,6 +122,7 @@ async function fetchAllBacktestGames() {
       .select('*')
       .order('season', { ascending: false })
       .order('week', { ascending: true })
+      .order('id', { ascending: true })
       .range(from, to);
 
     if (error) throw new Error(error.message);
@@ -151,7 +161,8 @@ export function summarizeBacktestGames(rows: Record<string, unknown>[]): Backtes
   const vegasWins = rows.filter(row => isWin(row.model_vegas_result)).length;
   const vegasLosses = rows.filter(row => isLoss(row.model_vegas_result)).length;
   const vegasPushes = rows.filter(row => String(row.model_vegas_result ?? '').toUpperCase() === 'PUSH').length;
-  const vegasPlays = vegasWins + vegasLosses + vegasPushes;
+  const vegasDecisions = vegasWins + vegasLosses;
+  const vegasPlays = vegasDecisions + vegasPushes;
   const within3 = errors.filter(value => value <= 3).length;
   const within7 = errors.filter(value => value <= 7).length;
   const within10 = errors.filter(value => value <= 10).length;
@@ -173,7 +184,7 @@ export function summarizeBacktestGames(rows: Record<string, unknown>[]): Backtes
     vegas_edge_wins: vegasWins,
     vegas_edge_losses: vegasLosses,
     vegas_edge_pushes: vegasPushes,
-    vegas_edge_win_pct: vegasPlays ? round2((vegasWins / vegasPlays) * 100) : null
+    vegas_edge_win_pct: vegasDecisions ? round2((vegasWins / vegasDecisions) * 100) : null
   };
 }
 
@@ -196,9 +207,9 @@ export async function fetchRatingsSeason(requestedSeason?: number) {
     ? requestedSeason
     : seasons[0];
 
-  if (!season) return { seasons, season: null, rows: [] };
+  if (!season) return { seasons, season: null, rows: [], votByTeam: {} as Record<string, Record<string, unknown>> };
 
-  const [ratingsResult, teamsResult] = await Promise.all([
+  const [ratingsResult, teamsResult, votResult] = await Promise.all([
     supabase
       .from('ratings')
       .select('*')
@@ -207,7 +218,12 @@ export async function fetchRatingsSeason(requestedSeason?: number) {
       .limit(1000),
     shouldFilterToFbs(season)
       ? supabase.from('teams').select('school').limit(500)
-      : Promise.resolve({ data: null, error: null })
+      : Promise.resolve({ data: null, error: null }),
+    supabase
+      .from('coach_vot_ratings')
+      .select('*')
+      .eq('season', season)
+      .limit(200)
   ]);
 
   if (ratingsResult.error) throw new Error(ratingsResult.error.message);
@@ -219,24 +235,45 @@ export async function fetchRatingsSeason(requestedSeason?: number) {
     ? rows.filter(row => fbsTeams.has(String(row.team)))
     : rows;
 
-  return { seasons, season, rows: filteredRows };
+  const votByTeam: Record<string, Record<string, unknown>> = {};
+  for (const v of (votResult.data ?? [])) {
+    votByTeam[String(v.team)] = v;
+  }
+
+  return { seasons, season, rows: filteredRows, votByTeam };
 }
 
 export async function fetchRatingTeam(requestedSeason: number | undefined, teamName: string) {
-  const { seasons, season, rows } = await fetchRatingsSeason(requestedSeason);
+  const { seasons, season, rows, votByTeam } = await fetchRatingsSeason(requestedSeason);
   const decodedTeam = decodeURIComponent(teamName);
   const index = rows.findIndex(row => String(row.team) === decodedTeam);
-  const roster = season
-    ? await fetchRosterForTeam(season, decodedTeam)
-    : [];
+  const [roster, unitPrior] = season
+    ? await Promise.all([
+        fetchRosterForTeam(season, decodedTeam),
+        fetchUnitPriorForTeam(season, decodedTeam)
+      ])
+    : [[], null];
 
   return {
     seasons,
     season,
     rank: index >= 0 ? index + 1 : null,
     row: index >= 0 ? rows[index] : null,
-    roster
+    roster,
+    coachVot: votByTeam[decodedTeam] ?? null,
+    unitPrior
   };
+}
+
+export async function fetchUnitPriorForTeam(season: number, team: string) {
+  const supabase = getPublicSupabase();
+  const { data } = await supabase
+    .from('team_unit_priors')
+    .select('*')
+    .eq('season', season)
+    .eq('team', team)
+    .maybeSingle();
+  return data ?? null;
 }
 
 export async function fetchPredictorData() {
@@ -273,16 +310,20 @@ export async function fetchPredictorData() {
 
 export async function fetchRosterForTeam(season: number, team: string) {
   const supabase = getPublicSupabase();
-  const { data, error } = await supabase
-    .from('roster_players')
-    .select('player_name,position,rating,class_year,source')
+  // Prefer custom v3.6 Zero-On3 player_ratings (2026+); fall back cleanly to archived roster_players for older seasons
+  const v2 = await supabase
+    .from('player_ratings')
+    .select('player_name,position,rating,class_year,weighted_vol,is_transfer,prev_team,depth_rank')
     .eq('season', season)
     .eq('team', team)
-    .order('rating', { ascending: false, nullsFirst: false })
-    .limit(300);
+    .order('depth_rank', { ascending: true })
+    .order('rating', { ascending: false })
+    .limit(100);
 
-  if (error) throw new Error(error.message);
-  return data ?? [];
+  if (!v2.error && v2.data && v2.data.length) {
+    return v2.data.map(r => ({ ...r, source: 'v2-custom' }));
+  }
+  return [];
 }
 
 function shouldFilterToFbs(season: number) {

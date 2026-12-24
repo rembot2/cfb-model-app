@@ -305,6 +305,7 @@ async function calculateRatings(season: number) {
       .order('team', { ascending: true })
       .order('model_week', { ascending: true, nullsFirst: false })
       .order('week', { ascending: true })
+      .order('id', { ascending: true })
       .range(from, from + pageSize - 1);
     if (error) throw error;
     statRows.push(...(data || []));
@@ -318,6 +319,7 @@ async function calculateRatings(season: number) {
       .eq('season', season)
       .order('team', { ascending: true })
       .order('player_name', { ascending: true })
+      .order('id', { ascending: true })
       .range(from, from + pageSize - 1);
     if (error) throw error;
     rosterRows.push(...(data || []));
@@ -460,7 +462,9 @@ async function generatePredictions(season: number) {
       const away = ratings.get(String(game.away_team));
       if (!home || !away) return null;
 
-      const prediction = predictGame(home, away, config.weights, config.calibration);
+      const prediction = predictGame(home, away, config.weights, config.calibration, {
+        neutralSite: Boolean(game.neutral_site)
+      });
       const vegasHomeSpread = lineMap.get(makeLineKey(game.season, game.season_type, game.week, game.home_team, game.away_team)) ?? null;
       const modelVegasDiff = vegasHomeSpread === null
         ? null
@@ -522,9 +526,9 @@ async function runBacktest(season: number, optimize = true) {
     coachInfluence: activeConfig.coachInfluence
   });
 
-  const evaluated = evaluateRatedGames(games, config.weights, config.calibration).games;
-  const rawGameRows = evaluated.map(mapBacktestGameRow);
-  const gameRows = dedupeRowsByConflictKey(rawGameRows, ['season', 'week', 'home_team', 'away_team']);
+  const rawEvaluated = evaluateRatedGames(games, config.weights, config.calibration).games;
+  const evaluated = dedupeRowsByConflictKey(rawEvaluated, ['season', 'week', 'homeTeam', 'awayTeam']);
+  const gameRows = evaluated.map(mapBacktestGameRow);
   const summaryRows = dedupeRowsByConflictKey(buildBacktestSummaryRows(season, evaluated), ['season', 'week']);
 
   await clearBacktestRows(supabase, season);
@@ -540,7 +544,7 @@ async function runBacktest(season: number, optimize = true) {
     season,
     status: 'success',
     games: gameRows.length,
-    duplicatesDropped: rawGameRows.length - gameRows.length,
+    duplicatesDropped: rawEvaluated.length - evaluated.length,
     summary: summaryRows.length,
     optimizedThrough: optimizationSeason,
     weightsUsed: config.weights,
@@ -1127,6 +1131,7 @@ async function buildRatedGamesForSeason(
         away,
         homePoints:      Number(game.home_points),
         awayPoints:      Number(game.away_points),
+        neutralSite:     Boolean(game.neutral_site),
         vegasHomeSpread: lineMap.get(makeLineKey(game.season, game.season_type, game.week, game.home_team, game.away_team)) ?? null
       };
     })
@@ -1147,6 +1152,7 @@ async function loadCompletedGameRowsForSeason(season: number) {
       .not('away_points', 'is', null)
       .order('model_week', { ascending: true, nullsFirst: false })
       .order('week', { ascending: true })
+      .order('id', { ascending: true })
       .range(from, from + pageSize - 1);
     if (error) throw error;
     rows.push(...(data || []));
@@ -1252,6 +1258,7 @@ async function loadWeeklyRatingSource(season: number): Promise<WeeklyRatingSourc
       .order('season', { ascending: true })
       .order('team', { ascending: true })
       .order('week', { ascending: true })
+      .order('id', { ascending: true })
       .range(from, from + pageSize - 1);
     if (error) throw error;
     statRows.push(...(data || []));
@@ -1265,6 +1272,7 @@ async function loadWeeklyRatingSource(season: number): Promise<WeeklyRatingSourc
       .eq('season', season)
       .order('team', { ascending: true })
       .order('player_name', { ascending: true })
+      .order('id', { ascending: true })
       .range(from, from + pageSize - 1);
     if (error) throw error;
     rosterRows.push(...(data || []));
@@ -1537,8 +1545,8 @@ function buildSummaryRow(season: string, week: string, games: EvaluatedGame[]) {
     vegas_edge_wins:        wins,
     vegas_edge_losses:      losses,
     vegas_edge_pushes:      pushes,
-    vegas_edge_win_pct:     wins + losses + pushes
-                              ? round2((wins / (wins + losses + pushes)) * 100)
+    vegas_edge_win_pct:     wins + losses
+                              ? round2((wins / (wins + losses)) * 100)
                               : null,
     synced_at:              new Date().toISOString()
   };

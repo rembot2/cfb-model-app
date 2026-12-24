@@ -19,6 +19,7 @@ export type RatedGame = {
   away: Rating;
   homePoints: number;
   awayPoints: number;
+  neutralSite?: boolean;
   vegasHomeSpread: number | null;
 };
 
@@ -80,7 +81,8 @@ export function evaluateRatedGame(
     adv.rushAdv * normalizedWeights.rush +
     adv.overallAdv * normalizedWeights.overall +
     adv.compositeAdv * normalizedWeights.composite;
-  const rawHomeMargin = weightedRatingGap * calibration.pointsPerRating + calibration.homeField;
+  const effectiveHomeField = game.neutralSite ? 0 : calibration.homeField;
+  const rawHomeMargin = weightedRatingGap * calibration.pointsPerRating + effectiveHomeField;
   const modelHomeMargin = calibrateModelMargin(rawHomeMargin, adv.compositeAdv, calibration);
   const actualHomeMargin = game.homePoints - game.awayPoints;
   const actualWinner = actualHomeMargin > 0 ? game.homeTeam : actualHomeMargin < 0 ? game.awayTeam : 'TIE';

@@ -73,7 +73,6 @@ const DEVELOPMENT_SCORE: Record<DevelopmentRating, number> = {
   Poor: -1,
   Terrible: -2
 };
-const FINAL_RATING_SCALE = 0.98;
 
 export type RatingOptions = {
   season: number;
@@ -140,7 +139,15 @@ export function calculateTeamRatings(
   const leagueAvgOff = mean(Object.values(rawRatings0).map((row) => row.off));
   const leagueStdOff = stdDev(Object.values(rawRatings0).map((row) => row.off)) || 1;
   const maxWeekBySeason = getMaxWeekBySeason(rows);
-  const teamStats = accumulateTeamStats(rows, seasonBaseWeight, rawRatings0, leagueAvgOff, leagueStdOff, maxSeason, maxWeekBySeason);
+  const teamStats = accumulateTeamStats(
+    rows,
+    seasonBaseWeight,
+    rawRatings0,
+    leagueAvgOff,
+    leagueStdOff,
+    maxSeason,
+    maxWeekBySeason
+  );
   const rawRatings = finalizeRawRatings(teamStats);
   const teams = Object.keys(rawRatings).filter(
     (team) => !options.requireTalent || talentScores[team] !== undefined
@@ -152,10 +159,10 @@ export function calculateTeamRatings(
 
   const zPpaOff = zScore(teams.map((team) => adjusted.off[team]));
   const zPpaDef = zScore(teams.map((team) => adjusted.def[team])).map((z) => -z);
-  const zSucOff = zScore(teams.map((team) => rawRatings[team].sucOff));
-  const zSucDef = zScore(teams.map((team) => rawRatings[team].sucDef)).map((z) => -z);
-  const zPpdOff = zScore(teams.map((team) => rawRatings[team].ppdOff));
-  const zPpdDef = zScore(teams.map((team) => rawRatings[team].ppdDef)).map((z) => -z);
+  const zSucOff = zScore(teams.map((team) => adjusted.sucOff[team]));
+  const zSucDef = zScore(teams.map((team) => adjusted.sucDef[team])).map((z) => -z);
+  const zPpdOff = zScore(teams.map((team) => adjusted.ppdOff[team]));
+  const zPpdDef = zScore(teams.map((team) => adjusted.ppdDef[team])).map((z) => -z);
   const zRushOff = zScore(teams.map((team) => adjusted.rushOff[team]));
   const zRushDef = zScore(teams.map((team) => adjusted.rushDef[team])).map((z) => -z);
   const zPassOff = zScore(teams.map((team) => adjusted.passOff[team]));
@@ -248,15 +255,37 @@ export function calculateTeamRatings(
     const offenseCoachBoost = coachActive ? coachScaleBoost(coach.offenseRating, coachInfluence.offenseBoost) : 0;
     const defenseCoachBoost = coachActive ? coachScaleBoost(coach.defenseRating, coachInfluence.defenseBoost) : 0;
     const developmentBoost = coachActive ? DEVELOPMENT_SCORE[coach.developmentRating] * coachInfluence.developmentBoost : 0;
-    const rushOff = scaleFinalRating(rushOffBase + offenseCoachBoost);
-    const passOff = scaleFinalRating(passOffBase + offenseCoachBoost);
-    const rushDef = scaleFinalRating(rushDefBase + defenseCoachBoost);
-    const passDef = scaleFinalRating(passDefBase + defenseCoachBoost);
+    const rushOff = clampRating(rushOffBase + offenseCoachBoost);
+    const passOff = clampRating(passOffBase + offenseCoachBoost);
+    const rushDef = clampRating(rushDefBase + defenseCoachBoost);
+    const passDef = clampRating(passDefBase + defenseCoachBoost);
     const schemePassRate = normalizeRate(rawRatings[team].passRate);
-    const offRatingRaw = isPreseasonProjection
-      ? round2(rushOff * (1 - schemePassRate) + passOff * schemePassRate)
-      : round2((rushOff + passOff) / 2);
-    const defRatingRaw = round2((rushDef + passDef) / 2);
+
+    // Overall offense/defense blend: 50% PPA + 30% Success Rate + 20% Pts/Drive
+    const overallOffPerfZ = 0.50 * zPpaOff[index] + 0.30 * zSucOff[index] + 0.20 * zPpdOff[index];
+    const overallDefPerfZ = 0.50 * zPpaDef[index] + 0.30 * zSucDef[index] + 0.20 * zPpdDef[index];
+    const overallOffTalent = isPreseasonProjection
+      ? rushOffTalent * (1 - schemePassRate) + passOffTalent * schemePassRate
+      : (rushOffTalent + passOffTalent) / 2;
+    const overallDefTalent = (rushDefTalent + passDefTalent) / 2;
+    const offRatingBase = blendTalentWithPerformance(
+      overallOffTalent,
+      zToRating(overallOffPerfZ),
+      offPerfSplit,
+      hasPositionTalent,
+      season,
+      ratingWeek
+    );
+    const defRatingBase = blendTalentWithPerformance(
+      overallDefTalent,
+      zToRating(overallDefPerfZ),
+      defPerfSplit,
+      hasPositionTalent,
+      season,
+      ratingWeek
+    );
+    const offRatingRaw = offRatingBase + offenseCoachBoost;
+    const defRatingRaw = defRatingBase + defenseCoachBoost;
 
     // Apply returning production adjustment for preseason projections
     // This nudges ratings toward or away from league mean based on
@@ -268,9 +297,9 @@ export function calculateTeamRatings(
       ? getPreseasonRpAdjustment(defRatingRaw, defRpData)
       : 0
 
-    const offRating = round2(clamp(offRatingRaw + offRpAdj, 0, 100));
-    const defRating = round2(clamp(defRatingRaw + defRpAdj, 0, 100));
-    const composite = scaleFinalRating((offRating + defRating) / 2 + developmentBoost);
+    const offRating = clampRating(offRatingRaw + offRpAdj);
+    const defRating = clampRating(defRatingRaw + defRpAdj);
+    const composite = clampRating((offRating + defRating) / 2 + developmentBoost);
 
     return {
       team,
@@ -406,10 +435,6 @@ function clampRating(value: number) {
   return round2(clamp(value, 0, 100));
 }
 
-function scaleFinalRating(value: number) {
-  return clampRating(value * FINAL_RATING_SCALE);
-}
-
 function buildRawOpponentBaseline(
   rows: RawTeamGameStat[],
   seasonBaseWeight: Map<number, number>
@@ -540,6 +565,10 @@ function opponentAdjust(
 
   let off = fromTeams(teams, (team) => rawRatings[team].ppaOff);
   let def = fromTeams(teams, (team) => rawRatings[team].ppaDef);
+  let sucOff = fromTeams(teams, (team) => rawRatings[team].sucOff);
+  let sucDef = fromTeams(teams, (team) => rawRatings[team].sucDef);
+  let ppdOff = fromTeams(teams, (team) => rawRatings[team].ppdOff);
+  let ppdDef = fromTeams(teams, (team) => rawRatings[team].ppdDef);
   let rushOff = fromTeams(teams, (team) => rawRatings[team].rushOff);
   let rushDef = fromTeams(teams, (team) => rawRatings[team].rushDef);
   let passOff = fromTeams(teams, (team) => rawRatings[team].passOff);
@@ -547,6 +576,10 @@ function opponentAdjust(
 
   const avgOff = mean(teams.map((team) => rawRatings[team].ppaOff));
   const avgDef = mean(teams.map((team) => rawRatings[team].ppaDef));
+  const avgSucOff = mean(teams.map((team) => rawRatings[team].sucOff));
+  const avgSucDef = mean(teams.map((team) => rawRatings[team].sucDef));
+  const avgPpdOff = mean(teams.map((team) => rawRatings[team].ppdOff));
+  const avgPpdDef = mean(teams.map((team) => rawRatings[team].ppdDef));
   const avgRushOff = mean(teams.map((team) => rawRatings[team].rushOff));
   const avgRushDef = mean(teams.map((team) => rawRatings[team].rushDef));
   const avgPassOff = mean(teams.map((team) => rawRatings[team].passOff));
@@ -555,6 +588,10 @@ function opponentAdjust(
   for (let iter = 0; iter < iterations; iter++) {
     const nOff: Record<string, number> = {};
     const nDef: Record<string, number> = {};
+    const nSucOff: Record<string, number> = {};
+    const nSucDef: Record<string, number> = {};
+    const nPpdOff: Record<string, number> = {};
+    const nPpdDef: Record<string, number> = {};
     const nRushOff: Record<string, number> = {};
     const nRushDef: Record<string, number> = {};
     const nPassOff: Record<string, number> = {};
@@ -565,6 +602,10 @@ function opponentAdjust(
       if (!opps.length) {
         nOff[team] = rawRatings[team].ppaOff;
         nDef[team] = rawRatings[team].ppaDef;
+        nSucOff[team] = rawRatings[team].sucOff;
+        nSucDef[team] = rawRatings[team].sucDef;
+        nPpdOff[team] = rawRatings[team].ppdOff;
+        nPpdDef[team] = rawRatings[team].ppdDef;
         nRushOff[team] = rawRatings[team].rushOff;
         nRushDef[team] = rawRatings[team].rushDef;
         nPassOff[team] = rawRatings[team].passOff;
@@ -576,6 +617,10 @@ function opponentAdjust(
         (acc, { opp, w }) => {
           acc.def += (def[opp] ?? 0) * w;
           acc.off += (off[opp] ?? 0) * w;
+          acc.sucDef += (sucDef[opp] ?? 0) * w;
+          acc.sucOff += (sucOff[opp] ?? 0) * w;
+          acc.ppdDef += (ppdDef[opp] ?? 0) * w;
+          acc.ppdOff += (ppdOff[opp] ?? 0) * w;
           acc.rushDef += (rushDef[opp] ?? 0) * w;
           acc.rushOff += (rushOff[opp] ?? 0) * w;
           acc.passDef += (passDef[opp] ?? 0) * w;
@@ -583,11 +628,15 @@ function opponentAdjust(
           acc.w += w;
           return acc;
         },
-        { def: 0, off: 0, rushDef: 0, rushOff: 0, passDef: 0, passOff: 0, w: 0 }
+        { def: 0, off: 0, sucDef: 0, sucOff: 0, ppdDef: 0, ppdOff: 0, rushDef: 0, rushOff: 0, passDef: 0, passOff: 0, w: 0 }
       );
       const w = sums.w || 1;
       nOff[team] = rawRatings[team].ppaOff + (avgDef - sums.def / w) * 0.5;
       nDef[team] = rawRatings[team].ppaDef + (avgOff - sums.off / w) * 0.5;
+      nSucOff[team] = rawRatings[team].sucOff + (avgSucDef - sums.sucDef / w) * 0.5;
+      nSucDef[team] = rawRatings[team].sucDef + (avgSucOff - sums.sucOff / w) * 0.5;
+      nPpdOff[team] = rawRatings[team].ppdOff + (avgPpdDef - sums.ppdDef / w) * 0.5;
+      nPpdDef[team] = rawRatings[team].ppdDef + (avgPpdOff - sums.ppdOff / w) * 0.5;
       nRushOff[team] = rawRatings[team].rushOff + (avgRushDef - sums.rushDef / w) * 0.5;
       nRushDef[team] = rawRatings[team].rushDef + (avgRushOff - sums.rushOff / w) * 0.5;
       nPassOff[team] = rawRatings[team].passOff + (avgPassDef - sums.passDef / w) * 0.5;
@@ -596,13 +645,17 @@ function opponentAdjust(
 
     off = nOff;
     def = nDef;
+    sucOff = nSucOff;
+    sucDef = nSucDef;
+    ppdOff = nPpdOff;
+    ppdDef = nPpdDef;
     rushOff = nRushOff;
     rushDef = nRushDef;
     passOff = nPassOff;
     passDef = nPassDef;
   }
 
-  return { off, def, rushOff, rushDef, passOff, passDef };
+  return { off, def, sucOff, sucDef, ppdOff, ppdDef, rushOff, rushDef, passOff, passDef };
 }
 
 function addWeighted(target: any, offKey: string, defKey: string, weightKey: string, offValue: unknown, defValue: unknown, weight: number) {
@@ -651,12 +704,8 @@ function stdDev(values: Array<number | null | undefined>) {
   return Math.sqrt(finite.reduce((sum, value) => sum + Math.pow(value - m, 2), 0) / finite.length);
 }
 
-function tenScaleToRating(value: number) {
-  return scaleFinalRating(75 + (value - 10) * 5);
-}
-
 function zToRating(value: number) {
-  return tenScaleToRating(10 + value * 3);
+  return 75 + value * 15;
 }
 
 function blendTalentWithPerformance(
@@ -667,7 +716,7 @@ function blendTalentWithPerformance(
   season: number,
   ratingWeek: number
 ) {
-  if (!hasPositionTalent) {
+  if (!hasPositionTalent || ratingWeek > 0) {
     const talentSplit = 1 - performanceSplit;
     return round2(talentRating * talentSplit + performanceRating * performanceSplit);
   }

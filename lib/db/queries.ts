@@ -113,6 +113,7 @@ async function fetchAllBacktestGames() {
       .select('*')
       .order('season', { ascending: false })
       .order('week', { ascending: true })
+      .order('id', { ascending: true })
       .range(from, to);
 
     if (error) throw new Error(error.message);
@@ -151,7 +152,8 @@ export function summarizeBacktestGames(rows: Record<string, unknown>[]): Backtes
   const vegasWins = rows.filter(row => isWin(row.model_vegas_result)).length;
   const vegasLosses = rows.filter(row => isLoss(row.model_vegas_result)).length;
   const vegasPushes = rows.filter(row => String(row.model_vegas_result ?? '').toUpperCase() === 'PUSH').length;
-  const vegasPlays = vegasWins + vegasLosses + vegasPushes;
+  const vegasDecisions = vegasWins + vegasLosses;
+  const vegasPlays = vegasDecisions + vegasPushes;
   const within3 = errors.filter(value => value <= 3).length;
   const within7 = errors.filter(value => value <= 7).length;
   const within10 = errors.filter(value => value <= 10).length;
@@ -173,7 +175,7 @@ export function summarizeBacktestGames(rows: Record<string, unknown>[]): Backtes
     vegas_edge_wins: vegasWins,
     vegas_edge_losses: vegasLosses,
     vegas_edge_pushes: vegasPushes,
-    vegas_edge_win_pct: vegasPlays ? round2((vegasWins / vegasPlays) * 100) : null
+    vegas_edge_win_pct: vegasDecisions ? round2((vegasWins / vegasDecisions) * 100) : null
   };
 }
 

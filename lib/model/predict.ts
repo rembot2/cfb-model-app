@@ -15,9 +15,6 @@ export const DEFAULT_CALIBRATION: ModelCalibration = {
   maxMargin: 24.5
 };
 
-const SIMILAR_TEAM_COMPOSITE_THRESHOLD = 3.0;
-const SIMILAR_TEAM_DAMPENER = 0.85;
-
 export function normalizeWeights(weights: ModelWeights): ModelWeights {
   const total = weights.pass + weights.rush + weights.overall + weights.composite;
   if (!total) return DEFAULT_WEIGHTS;
@@ -54,14 +51,10 @@ export function calculateMatchupAdvantages(home: Rating, away: Rating): MatchupA
 
 export function calibrateModelMargin(
   rawHomeMargin: number,
-  compositeAdv: number,
+  _compositeAdv: number,
   calibration: ModelCalibration
 ): number {
-  let margin = rawHomeMargin;
-  if (Math.abs(compositeAdv || 0) < SIMILAR_TEAM_COMPOSITE_THRESHOLD) {
-    margin *= SIMILAR_TEAM_DAMPENER;
-  }
-  margin *= calibration.marginShrink;
+  let margin = rawHomeMargin * calibration.marginShrink;
   margin = Math.max(-calibration.maxMargin, Math.min(calibration.maxMargin, margin));
   return roundToHalf(margin);
 }
@@ -70,7 +63,8 @@ export function predictGame(
   home: Rating,
   away: Rating,
   weights: ModelWeights = DEFAULT_WEIGHTS,
-  calibration: ModelCalibration = DEFAULT_CALIBRATION
+  calibration: ModelCalibration = DEFAULT_CALIBRATION,
+  options?: { neutralSite?: boolean }
 ): GamePrediction {
   const normalizedWeights = normalizeWeights(weights);
   const adv = calculateMatchupAdvantages(home, away);
@@ -80,7 +74,8 @@ export function predictGame(
     adv.overallAdv * normalizedWeights.overall +
     adv.compositeAdv * normalizedWeights.composite;
 
-  const rawModelHomeMargin = weightedRatingGap * calibration.pointsPerRating + calibration.homeField;
+  const effectiveHomeField = options?.neutralSite ? 0 : calibration.homeField;
+  const rawModelHomeMargin = weightedRatingGap * calibration.pointsPerRating + effectiveHomeField;
   const modelHomeMargin = calibrateModelMargin(rawModelHomeMargin, adv.compositeAdv, calibration);
   const predictedWinner = modelHomeMargin > 0 ? home.team : away.team;
   const predictedMargin = Math.abs(modelHomeMargin);

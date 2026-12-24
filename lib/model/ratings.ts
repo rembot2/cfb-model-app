@@ -106,6 +106,8 @@ export type RatingOptions = {
     defScale: number;
     netScale: number;
   };
+  /** Phase 3: optional CFBD Player Engine position grades keyed by team (overrides On3 roster-derived position ratings). */
+  positionRatingsOverride?: Record<string, Partial<PositionRatings>>;
   returningProduction?: Record<string, {
   ret_prod: number;
   off_ret:  number;
@@ -190,7 +192,23 @@ export function calculateTeamRatings(
     ? buildPositionGroupRatings(teams, options.rosterPlayers)
     : null;
   return teams.map((team, index) => {
-    const positions = positionModel?.ratings[team];
+    const override = options.positionRatingsOverride?.[team];
+    const basePos = positionModel?.ratings[team];
+    const positions = override
+      ? ({
+          QB: override.QB ?? basePos?.QB ?? 75,
+          RB: override.RB ?? basePos?.RB ?? 75,
+          WR: override.WR ?? basePos?.WR ?? 75,
+          TE: override.TE ?? basePos?.TE ?? 75,
+          OL: override.OL ?? basePos?.OL ?? 75,
+          DL: override.DL ?? basePos?.DL ?? 75,
+          LB: override.LB ?? basePos?.LB ?? 75,
+          CB: override.CB ?? basePos?.CB ?? 75,
+          S: override.S ?? basePos?.S ?? 75,
+          K: override.K ?? basePos?.K ?? 75,
+          P: override.P ?? basePos?.P ?? 75
+        } as PositionRatings)
+      : basePos;
     const coach = coachMap[team] || defaultCoachConfig();
     const coachYears = coach.hireYear > 0 ? season - coach.hireYear : 99;
     const targetTalentSplit = season >= 2026

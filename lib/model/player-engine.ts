@@ -1,9 +1,10 @@
 /**
- * Leak-free CFBD Player & Unit Rating Engine (Phase 3).
+ * Leak-free CFBD Player & Unit Rating Engine (Phase 3 — v3.5 Pure Custom, Zero On3).
  *
  * Strictly point-in-time: when building preseason position grades for season S,
- * uses ONLY player stats, recruiting priors, team advanced stats, and Ridge
- * opponent strength from seasons <= S - 1. Never reads season S performance.
+ * uses ONLY player counting stats, PPA/usage, recruiting priors, team advanced
+ * stats, Ridge opponent strength, and program development residuals from
+ * seasons <= S - 1 (plus season S rosters and signing-day recruiting priors).
  */
 
 import { isServiceAcademy } from './coach-vot';
@@ -56,6 +57,38 @@ export type EnginePlayerUsage = {
   rush: number;
 };
 
+export type EnginePlayerPassing = {
+  season: number;
+  cfbd_id: string | null;
+  name: string;
+  team: string;
+  att: number;
+  comp: number;
+  yds: number;
+  td: number;
+  int: number;
+};
+
+export type EnginePlayerRushing = {
+  season: number;
+  cfbd_id: string | null;
+  name: string;
+  team: string;
+  car: number;
+  yds: number;
+  td: number;
+};
+
+export type EnginePlayerReceiving = {
+  season: number;
+  cfbd_id: string | null;
+  name: string;
+  team: string;
+  rec: number;
+  yds: number;
+  td: number;
+};
+
 export type EnginePlayerDefStats = {
   season: number;
   cfbd_id: string | null;
@@ -66,6 +99,24 @@ export type EnginePlayerDefStats = {
   pd: number;
   hur: number;
   tot: number;
+  solo?: number;
+  int?: number;
+};
+
+export type EngineTeamSeasonStats = {
+  season: number;
+  team: string;
+  games: number;
+  passAttempts: number;
+  passCompletions: number;
+  netPassingYards: number;
+  rushingAttempts: number;
+  rushingYards: number;
+  totalYards: number;
+  sacks: number;
+  tacklesForLoss: number;
+  sacksAllowed: number | null;
+  offPlays: number;
 };
 
 export type EngineTeamAdvSeason = {
@@ -81,6 +132,11 @@ export type EngineTeamAdvSeason = {
   def_havoc_db: number | null;
 };
 
+export type EngineTeamConf = {
+  school: string;
+  conference: string;
+};
+
 export type EngineReturningProd = {
   season: number;
   team: string;
@@ -90,15 +146,19 @@ export type EngineReturningProd = {
 
 export type PlayerEngineSeasonContext = {
   season: number;
-  /** Ridge opponent-adjusted team z-scores for season t (end of season) */
   ridgeOffZ: Record<string, number>;
   ridgeDefZ: Record<string, number>;
   ridgeRushOffZ: Record<string, number>;
   ridgeRushDefZ: Record<string, number>;
   ridgePassDefZ: Record<string, number>;
-  /** Average opponent Ridge defense z-score faced by team in season t (higher = tougher defenses faced) */
+  ridgePassOffZ?: Record<string, number>;
   avgOppDefZ: Record<string, number>;
+  avgOppPassDefZ?: Record<string, number>;
+  avgOppOffZ?: Record<string, number>;
+  avgOppPassOffZ?: Record<string, number>;
   advByTeam: Map<string, EngineTeamAdvSeason>;
+  talentByTeam?: Map<string, number>;
+  gamesByTeam?: Map<string, number>;
 };
 
 export type SkillPlayerDetail = {
@@ -112,17 +172,35 @@ export type SkillPlayerDetail = {
   prodZ: number | null;
   playerZ: number;
   starterScore: number;
+  isTransfer: boolean;
   rating: number;
+};
+
+export type EngineUnitRatings = {
+  rushOff: number;
+  passOff: number;
+  rushDef: number;
+  passDef: number;
 };
 
 export type PlayerEngineResult = {
   season: number;
   ratingsByTeam: Record<string, EnginePositionRatings>;
+  /** v3.6: standardized unit-level talent ratings matched to FBS unit spread. */
+  unitRatingsByTeam: Record<string, EngineUnitRatings>;
   qbLeaderboard: SkillPlayerDetail[];
+  rbLeaderboard: SkillPlayerDetail[];
+  wrLeaderboard: SkillPlayerDetail[];
+  teLeaderboard: SkillPlayerDetail[];
+  dlLeaderboard: SkillPlayerDetail[];
   teamMatchStats: {
     rosterCount: number;
     matchedRecruit: number;
+    matchedPriorStats: number;
     matchedPriorPpa: number;
+    inferredYears: number;
+    transfers: number;
+    hasSacksAllowedPrev: boolean;
   };
 };
 
@@ -138,21 +216,43 @@ export const ENGINE_DEPTH_WEIGHTS: Record<EnginePositionGroup, number[]> = {
   S: [0.45, 0.40, 0.15]
 };
 
-const SKILL_GROUPS: EnginePositionGroup[] = ['QB', 'RB', 'WR', 'TE'];
-const TRENCH_DEF_GROUPS: EnginePositionGroup[] = ['OL', 'DL', 'LB', 'CB', 'S'];
-const PRIOR_SHRINK_PLAYS: Record<EnginePositionGroup, number> = {
-  QB: 250,
-  RB: 120,
-  WR: 80,
-  TE: 60,
-  OL: 0,
-  DL: 0,
-  LB: 0,
-  CB: 0,
-  S: 0
+/** Empirical On3 team-unit std devs measured from 2024–2025 Supabase roster_players. */
+export const ON3_EMPIRICAL_POS_STD: Record<EnginePositionGroup, number> = {
+  QB: 5.5,
+  RB: 4.4,
+  WR: 3.3,
+  TE: 3.8,
+  OL: 3.8,
+  DL: 4.0,
+  LB: 3.8,
+  CB: 3.6,
+  S: 4.0
 };
+
+const SKILL_GROUPS: EnginePositionGroup[] = ['QB', 'RB', 'WR', 'TE'];
+const DEF_GROUPS: EnginePositionGroup[] = ['DL', 'LB', 'CB', 'S'];
+const ALL_GROUPS: EnginePositionGroup[] = ['QB', 'RB', 'WR', 'TE', 'OL', 'DL', 'LB', 'CB', 'S'];
+
+const PRIOR_SHRINK_VOL: Record<EnginePositionGroup, number> = {
+  QB: 180, // pass_att shrinkage (rush uses separate K_rush = 70)
+  RB: 100,
+  WR: 70,
+  TE: 55,
+  OL: 0,
+  DL: 35,
+  LB: 45,
+  CB: 30,
+  S: 55 // increased shrinkage so Safeties lean more on recruiting prior & unit context
+};
+const QB_RUSH_SHRINK_ATT = 70;
+const DEFAULT_UNIT_TALENT_STD = 6.0;
+
 const RECENCY_BY_LAG: Record<number, number> = { 1: 1.0, 2: 0.5, 3: 0.25 };
-const UNRANKED_PRIOR_Z = -1.0;
+const UNRANKED_PRIOR_Z = -0.85;
+const RECRUIT_SCALE = 0.45;
+const BENCH_DECAY_TARGET = -0.35;
+const FCS_CONF_RIDGE_Z = -1.25;
+const UNIT_RATING_MEAN = 75;
 
 function normName(name: unknown): string {
   return String(name || '')
@@ -191,338 +291,681 @@ const stdDev = (arr: number[]) => {
 };
 const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v));
 const round2 = (v: number) => Math.round(v * 100) / 100;
-const UNIT_RATING_MEAN = 75;
-const UNIT_RATING_STD = 7.5;
-const zToRating = (z: number) => round2(clamp(UNIT_RATING_MEAN + z * UNIT_RATING_STD, 45, 98));
+const round3 = (v: number) => Math.round(v * 1000) / 1000;
+
+function zToUnitRating(z: number, pos: EnginePositionGroup, stdOverride?: number): number {
+  const s = stdOverride ?? ON3_EMPIRICAL_POS_STD[pos];
+  return round2(clamp(UNIT_RATING_MEAN + z * s, 45, 99));
+}
+
+function fitTalentAcademyOls(talentZ: number[], academy: number[], ys: number[]) {
+  const n = ys.length;
+  if (n < 5 || talentZ.length !== n || academy.length !== n) {
+    return { intercept: mean(ys), slope: 0, academyEffect: 0 };
+  }
+  const A = [[0, 0, 0], [0, 0, 0], [0, 0, 0]];
+  const b = [0, 0, 0];
+  for (let i = 0; i < n; i++) {
+    const x = [1, talentZ[i], academy[i]];
+    const y = ys[i];
+    for (let r = 0; r < 3; r++) {
+      b[r] += x[r] * y;
+      for (let c = 0; c < 3; c++) A[r][c] += x[r] * x[c];
+    }
+  }
+  A[0][0] += 1e-8;
+  A[1][1] += 1e-8;
+  A[2][2] += 1e-8;
+  const M = A.map((row, r) => [...row, b[r]]);
+  for (let col = 0; col < 3; col++) {
+    let pivot = col;
+    for (let r = col + 1; r < 3; r++) {
+      if (Math.abs(M[r][col]) > Math.abs(M[pivot][col])) pivot = r;
+    }
+    [M[col], M[pivot]] = [M[pivot], M[col]];
+    const div = M[col][col] || 1e-12;
+    for (let j = col; j <= 3; j++) M[col][j] /= div;
+    for (let r = 0; r < 3; r++) {
+      if (r === col) continue;
+      const factor = M[r][col];
+      for (let j = col; j <= 3; j++) M[r][j] -= factor * M[col][j];
+    }
+  }
+  return { intercept: M[0][3], slope: M[1][3], academyEffect: M[2][3] };
+}
+
+function weightedZMap(
+  entries: Array<{ key: string; value: number; weight: number }>
+): Map<string, number> {
+  const out = new Map<string, number>();
+  if (!entries.length) return out;
+  const wSum = entries.reduce((s, e) => s + Math.max(e.weight, 0), 0);
+  if (wSum <= 0) return out;
+  const m = entries.reduce((s, e) => s + e.value * Math.max(e.weight, 0), 0) / wSum;
+  const variance = entries.reduce((s, e) => s + Math.max(e.weight, 0) * (e.value - m) ** 2, 0) / wSum;
+  const sd = Math.sqrt(Math.max(variance, 1e-6));
+  for (const e of entries) {
+    out.set(e.key, clamp((e.value - m) / sd, -3.0, 3.0));
+  }
+  return out;
+}
+
+function devAgeBump(year: number): number {
+  if (year === 2) return 0.15;
+  if (year === 3) return 0.08;
+  if (year === 4) return 0.02;
+  return 0;
+}
+
+function olMaturityBump(year: number): number {
+  if (year <= 1) return -0.25;
+  if (year === 2) return 0;
+  if (year === 3) return 0.15;
+  return 0.25;
+}
 
 export type PlayerEngineInputs = {
   targetSeason: number;
   roster: EngineRosterPlayer[];
+  /** Prior rosters keyed by season [S-4, S-1] for class-year inference, OL continuity & transfer history. */
+  priorRosters?: Record<number, EngineRosterPlayer[]>;
   recruits: EngineRecruitRecord[];
-  /** Prior seasons [S-3, S-1] player PPA rows */
   priorPpa: EnginePlayerPpa[];
-  /** Prior seasons [S-3, S-1] player usage rows */
   priorUsage: EnginePlayerUsage[];
-  /** Prior season [S-1] defensive counting stats */
+  priorPassing?: EnginePlayerPassing[];
+  priorRushing?: EnginePlayerRushing[];
+  priorReceiving?: EnginePlayerReceiving[];
   priorDefStats: EnginePlayerDefStats[];
-  /** Prior seasons [S-3, S-1] Ridge + advanced team context */
+  teamSeasonStats?: EngineTeamSeasonStats[];
+  /** Conference mapping per season for transfer tierShift (defaults to empty if omitted). */
+  teamConferences?: Record<number, EngineTeamConf[]>;
+  /** Prior seasons [S-4, S-1] Ridge + advanced team context + talent (for progDevZ). */
   seasonContexts: Record<number, PlayerEngineSeasonContext>;
-  /** Target season returning production (CFBD /player/returning?year=S) */
   returningProd: EngineReturningProd[];
-  /** Opponent-adjustment alpha applied to avgOppDefZ. Default 0.12. */
   oppAdjAlpha?: number;
+  /** v3.6: opponent pass defense adjustment weight on QB passing PPA (default 0.12; swept vs 0.35–0.60). */
+  qbOppAdjAlpha?: number;
+  /** Optional uniform rating std dev override (default uses empirical On3 per-position std devs). */
+  ratingStdOverride?: number;
+  /** v3.6: FBS std dev for standardized 4 unit-level talent ratings (default 6.0; matches realistic FBS unit spread). */
+  unitTalentStd?: number;
+  /** v3.6: FBS mean for standardized 4 unit-level talent ratings (default 75). */
+  unitTalentMean?: number;
+};
+
+type SeasonPlayerStat = {
+  season: number;
+  team: string;
+  cfbd_id: string | null;
+  name: string;
+  pos: EnginePositionGroup;
+  volume: number;
+  usageAll: number;
+  prodZ: number;
+  games: number;
+  rawRec: number;
+  /** QB split passing vs rushing stats so rush attempts never inflate tiny passing samples. */
+  passAtt?: number;
+  passProdZ?: number;
+  rushAtt?: number;
+  rushProdZ?: number;
 };
 
 export function buildPlayerEngineRatings(inputs: PlayerEngineInputs): PlayerEngineResult {
-  const { targetSeason, roster, recruits, priorPpa, priorUsage, priorDefStats, seasonContexts, returningProd } = inputs;
+  const {
+    targetSeason,
+    roster,
+    priorRosters = {},
+    recruits,
+    priorPpa,
+    priorUsage,
+    priorPassing = [],
+    priorRushing = [],
+    priorReceiving = [],
+    priorDefStats,
+    teamSeasonStats = [],
+    teamConferences = {},
+    seasonContexts,
+    returningProd
+  } = inputs;
+
   const alpha = inputs.oppAdjAlpha ?? 0.12;
+  const qbAlpha = inputs.qbOppAdjAlpha ?? 0.12;
+  const unitStd = inputs.unitTalentStd ?? DEFAULT_UNIT_TALENT_STD;
+  const unitMean = inputs.unitTalentMean ?? UNIT_RATING_MEAN;
   const minPriorSeason = targetSeason - 3;
   const maxPriorSeason = targetSeason - 1;
+  const prevCtx = seasonContexts[maxPriorSeason];
 
   // 1. Index recruiting composite ratings (strictly class year <= targetSeason)
   const validRecruits = recruits.filter((r) => r.year <= targetSeason && Number.isFinite(r.rating));
   const recMean = mean(validRecruits.map((r) => r.rating));
   const recStd = stdDev(validRecruits.map((r) => r.rating));
-  const recById = new Map<string, number>();
-  const recByNameState = new Map<string, number>();
+  const recById = new Map<string, { rating: number; year: number }>();
+  const recByNameState = new Map<string, { rating: number; year: number }>();
 
   for (const r of validRecruits) {
-    if (r.id) recById.set(r.id, r.rating);
+    if (r.id) recById.set(r.id, { rating: r.rating, year: r.year });
     const nk = normName(r.name);
     const st = normState(r.state);
     if (nk && st) {
       const k = `${nk}|${st}`;
-      if (!recByNameState.has(k) || r.rating > recByNameState.get(k)!) {
-        recByNameState.set(k, r.rating);
+      const prev = recByNameState.get(k);
+      if (!prev || r.rating > prev.rating) {
+        recByNameState.set(k, { rating: r.rating, year: r.year });
       }
     }
   }
 
-  const getSkillRecruitPriorZ = (p: EngineRosterPlayer): { priorZ: number; matched: boolean } => {
-    // Scale skill recruiting priors by 0.38 (max ~±0.76) so unproven 5-stars cannot outrank proven starters.
+  const lookupRecruit = (p: EngineRosterPlayer): { basePriorZ: number; matched: boolean; recruitYear: number | null } => {
     for (const rid of p.recruit_ids || []) {
-      const val = recById.get(String(rid));
-      if (val !== undefined) return { priorZ: clamp((val - recMean) / recStd, -2.0, 2.0) * 0.38, matched: true };
-    }
-    const nk = normName(p.name);
-    const st = normState(p.home_state);
-    if (nk && st) {
-      const val = recByNameState.get(`${nk}|${st}`);
-      if (val !== undefined) return { priorZ: clamp((val - recMean) / recStd, -2.0, 2.0) * 0.38, matched: true };
-    }
-    return { priorZ: UNRANKED_PRIOR_Z * 0.38, matched: false };
-  };
-
-  const getRecruitPriorZ = (p: EngineRosterPlayer): { priorZ: number; matched: boolean } => {
-    for (const rid of p.recruit_ids || []) {
-      const val = recById.get(String(rid));
-      if (val !== undefined) return { priorZ: clamp((val - recMean) / recStd, -2.0, 2.0) * 0.65, matched: true };
-    }
-    const nk = normName(p.name);
-    const st = normState(p.home_state);
-    if (nk && st) {
-      const val = recByNameState.get(`${nk}|${st}`);
-      if (val !== undefined) return { priorZ: clamp((val - recMean) / recStd, -2.0, 2.0) * 0.65, matched: true };
-    }
-    return { priorZ: UNRANKED_PRIOR_Z * 0.65, matched: false };
-  };
-
-function inferPlays(r: EnginePlayerPpa): number {
-  if (r.countable_plays > 0) return r.countable_plays;
-  if (r.tot_all !== null && r.avg_all !== null && Number.isFinite(r.tot_all) && Number.isFinite(r.avg_all) && Math.abs(r.avg_all) >= 0.005) {
-    return Math.min(900, Math.max(1, Math.round(Math.abs(r.tot_all / r.avg_all))));
-  }
-  return 0;
-}
-
-  // 2. Standardize prior-season opponent-adjusted player PPA within (season, position)
-  const validPpa = priorPpa
-    .map((r) => ({ ...r, countable_plays: inferPlays(r) }))
-    .filter(
-      (r) => r.season >= minPriorSeason && r.season <= maxPriorSeason && r.countable_plays > 0 && r.avg_all !== null && Number.isFinite(r.avg_all)
-    );
-
-  // Store standardized player-season records indexed by cfbd_id and normalized name
-  type StdPpaRec = {
-    season: number;
-    team: string;
-    plays: number;
-    adjPpaZ: number;
-    rawPpa: number;
-    pos: EnginePositionGroup;
-  };
-  const ppaById = new Map<string, StdPpaRec[]>();
-  const ppaByName = new Map<string, StdPpaRec[]>();
-
-  // Group by (season, pos) for position-relative standardization
-  const bySeasonPos = new Map<string, Array<{ row: EnginePlayerPpa; adjPpa: number; pos: EnginePositionGroup }>>();
-  for (const row of validPpa) {
-    const pos = normalizeEnginePosition(row.position);
-    if (!pos || !SKILL_GROUPS.includes(pos)) continue;
-    const ctx = seasonContexts[row.season];
-    const oppDefZ = ctx?.avgOppDefZ[row.team] ?? 0;
-    // Higher avgOppDefZ = tougher opposing defenses faced -> boost adjusted PPA
-    const adjPpa = (row.avg_all as number) + alpha * oppDefZ;
-    const gk = `${row.season}|${pos}`;
-    if (!bySeasonPos.has(gk)) bySeasonPos.set(gk, []);
-    bySeasonPos.get(gk)!.push({ row, adjPpa, pos });
-  }
-
-  for (const entries of bySeasonPos.values()) {
-    // Play-weighted mean & std among meaningful samples (>= 15 plays) so 1-snap flukes don't skew distribution
-    const significant = entries.filter((e) => e.row.countable_plays >= 15);
-    const base = significant.length >= 10 ? significant : entries;
-    const wTotal = base.reduce((s, e) => s + e.row.countable_plays, 0) || 1;
-    const m = base.reduce((s, e) => s + e.adjPpa * e.row.countable_plays, 0) / wTotal;
-    const variance = base.reduce((s, e) => s + e.row.countable_plays * (e.adjPpa - m) ** 2, 0) / wTotal;
-    const sd = Math.sqrt(Math.max(variance, 1e-4));
-
-    for (const e of entries) {
-      const rec: StdPpaRec = {
-        season: e.row.season,
-        team: e.row.team,
-        plays: e.row.countable_plays,
-        adjPpaZ: clamp((e.adjPpa - m) / sd, -3.0, 3.0),
-        rawPpa: e.row.avg_all as number,
-        pos: e.pos
-      };
-      if (e.row.cfbd_id) {
-        if (!ppaById.has(e.row.cfbd_id)) ppaById.set(e.row.cfbd_id, []);
-        ppaById.get(e.row.cfbd_id)!.push(rec);
+      const hit = recById.get(String(rid));
+      if (hit) {
+        return {
+          basePriorZ: clamp((hit.rating - recMean) / recStd, -2.0, 2.0) * RECRUIT_SCALE,
+          matched: true,
+          recruitYear: hit.year
+        };
       }
-      const nk = normName(e.row.name);
+    }
+    const nk = normName(p.name);
+    const st = normState(p.home_state);
+    if (nk && st) {
+      const hit = recByNameState.get(`${nk}|${st}`);
+      if (hit) {
+        return {
+          basePriorZ: clamp((hit.rating - recMean) / recStd, -2.0, 2.0) * RECRUIT_SCALE,
+          matched: true,
+          recruitYear: hit.year
+        };
+      }
+    }
+    // Service academies never get penalized as -0.85 walk-ons for missing 247Sports profiles
+    return {
+      basePriorZ: isServiceAcademy(p.team) ? 0 : UNRANKED_PRIOR_Z,
+      matched: false,
+      recruitYear: null
+    };
+  };
+
+  // 2. Index team season stats & games played
+  const teamStatsKey = (s: number, t: string) => `${s}|${t}`;
+  const teamStatsMap = new Map<string, EngineTeamSeasonStats>();
+  for (const ts of teamSeasonStats) {
+    if (ts.season >= minPriorSeason && ts.season <= maxPriorSeason) {
+      teamStatsMap.set(teamStatsKey(ts.season, ts.team), ts);
+    }
+  }
+  const getTeamGames = (s: number, t: string) =>
+    Math.max(1, teamStatsMap.get(teamStatsKey(s, t))?.games || seasonContexts[s]?.gamesByTeam?.get(t) || 12);
+
+  // 3. Index conference mapping & S-1 conference mean Ridge net z-scores for transfer tierShift
+  const confBySeasonTeam = new Map<string, string>();
+  for (const [yrStr, list] of Object.entries(teamConferences)) {
+    const yr = Number(yrStr);
+    for (const c of list) confBySeasonTeam.set(`${yr}|${c.school}`, c.conference);
+  }
+  const confMeanRidgeZ = new Map<string, number>();
+  if (prevCtx) {
+    const byConf = new Map<string, number[]>();
+    for (const team of Object.keys(prevCtx.ridgeOffZ)) {
+      const conf = confBySeasonTeam.get(`${maxPriorSeason}|${team}`) || 'Independent';
+      const net = 0.5 * ((prevCtx.ridgeOffZ[team] ?? 0) + (prevCtx.ridgeDefZ[team] ?? 0));
+      if (!byConf.has(conf)) byConf.set(conf, []);
+      byConf.get(conf)!.push(net);
+    }
+    for (const [conf, vals] of byConf.entries()) {
+      confMeanRidgeZ.set(conf, mean(vals));
+    }
+  }
+  const getTierShift = (prevTeam: string, currTeam: string): number => {
+    if (!prevTeam || prevTeam === currTeam) return 0;
+    const prevConf = confBySeasonTeam.get(`${maxPriorSeason}|${prevTeam}`) ?? confBySeasonTeam.get(`${targetSeason}|${prevTeam}`);
+    const currConf = confBySeasonTeam.get(`${targetSeason}|${currTeam}`) ?? confBySeasonTeam.get(`${maxPriorSeason}|${currTeam}`);
+    const prevZ = prevConf ? (confMeanRidgeZ.get(prevConf) ?? FCS_CONF_RIDGE_Z) : FCS_CONF_RIDGE_Z;
+    const currZ = currConf ? (confMeanRidgeZ.get(currConf) ?? 0) : 0;
+    return currZ - prevZ;
+  };
+
+  // 4. Rolling [S-4, S-1] Program Development Residuals (with isServiceAcademy indicator)
+  const progRushOffDevZ = new Map<string, number>();
+  const progRushDefDevZ = new Map<string, number>();
+  const progPassDefDevZ = new Map<string, number>();
+  {
+    const devAccum = new Map<string, { w: number; ro: number; rd: number; pd: number; n: number }>();
+    for (let s = targetSeason - 4; s <= targetSeason - 1; s++) {
+      const ctx = seasonContexts[s];
+      if (!ctx) continue;
+      const tList = Object.keys(ctx.ridgeOffZ);
+      if (tList.length < 10) continue;
+      const tRaw = tList.map((t) => ctx.talentByTeam?.get(t) ?? null);
+      const validT = tRaw.filter((v): v is number => v !== null && Number.isFinite(v)).sort((a, b) => a - b);
+      const medT = validT.length ? validT[validT.length >> 1] : 0;
+      const filledT = tRaw.map((v) => (v !== null && Number.isFinite(v) ? v : medT));
+      const mT = mean(filledT);
+      const sdT = stdDev(filledT) || 1;
+      const tz = filledT.map((v) => (v - mT) / sdT);
+      const acad = tList.map((t) => (isServiceAcademy(t) ? 1 : 0));
+
+      const fitRo = fitTalentAcademyOls(tz, acad, tList.map((t) => ctx.ridgeRushOffZ[t] ?? 0));
+      const fitRd = fitTalentAcademyOls(tz, acad, tList.map((t) => ctx.ridgeRushDefZ[t] ?? 0));
+      const fitPd = fitTalentAcademyOls(tz, acad, tList.map((t) => ctx.ridgePassDefZ[t] ?? 0));
+
+      const yearsBack = targetSeason - s;
+      const sf = Math.pow(0.7, yearsBack - 1) * (s === 2020 ? 0.5 : 1.0);
+      tList.forEach((t, i) => {
+        const resRo = (ctx.ridgeRushOffZ[t] ?? 0) - (fitRo.intercept + fitRo.slope * tz[i] + fitRo.academyEffect * acad[i]);
+        const resRd = (ctx.ridgeRushDefZ[t] ?? 0) - (fitRd.intercept + fitRd.slope * tz[i] + fitRd.academyEffect * acad[i]);
+        const resPd = (ctx.ridgePassDefZ[t] ?? 0) - (fitPd.intercept + fitPd.slope * tz[i] + fitPd.academyEffect * acad[i]);
+        const cur = devAccum.get(t) || { w: 0, ro: 0, rd: 0, pd: 0, n: 0 };
+        cur.w += sf;
+        cur.ro += resRo * sf;
+        cur.rd += resRd * sf;
+        cur.pd += resPd * sf;
+        cur.n += 1;
+        devAccum.set(t, cur);
+      });
+    }
+    for (const [t, a] of devAccum.entries()) {
+      const shrink = a.n / (a.n + 2.0);
+      progRushOffDevZ.set(t, clamp((a.ro / (a.w || 1)) * shrink, -2.0, 2.0));
+      progRushDefDevZ.set(t, clamp((a.rd / (a.w || 1)) * shrink, -2.0, 2.0));
+      progPassDefDevZ.set(t, clamp((a.pd / (a.w || 1)) * shrink, -2.0, 2.0));
+    }
+  }
+
+  // 5. Build prior roster lookup for earliest season, S-1 team talent mean & OL continuity
+  const earliestRosterYrById = new Map<string, number>();
+  const earliestRosterYrByName = new Map<string, number>();
+  const prevRosterOlIdsByTeam = new Map<string, Set<string>>();
+  const prevRosterOlNamesByTeam = new Map<string, Set<string>>();
+  const prevTeamById = new Map<string, string>();
+  const prevTeamByName = new Map<string, string>();
+  const prevTeamTalentZ = new Map<string, number>();
+
+  for (let s = targetSeason - 4; s <= maxPriorSeason; s++) {
+    const rList = priorRosters[s] || [];
+    const talentSums = new Map<string, number[]>();
+    for (const p of rList) {
+      if (p.cfbd_id) {
+        const cur = earliestRosterYrById.get(p.cfbd_id);
+        if (cur === undefined || s < cur) earliestRosterYrById.set(p.cfbd_id, s);
+        if (s === maxPriorSeason) prevTeamById.set(p.cfbd_id, p.team);
+      }
+      const nk = normName(p.name);
       if (nk) {
-        if (!ppaByName.has(nk)) ppaByName.set(nk, []);
-        ppaByName.get(nk)!.push(rec);
+        const curN = earliestRosterYrByName.get(nk);
+        if (curN === undefined || s < curN) earliestRosterYrByName.set(nk, s);
+        if (s === maxPriorSeason) prevTeamByName.set(nk, p.team);
+      }
+      if (s === maxPriorSeason) {
+        const rec = lookupRecruit(p);
+        if (rec.matched) {
+          if (!talentSums.has(p.team)) talentSums.set(p.team, []);
+          talentSums.get(p.team)!.push(rec.basePriorZ);
+        }
+        if (normalizeEnginePosition(p.position) === 'OL') {
+          if (p.cfbd_id) {
+            if (!prevRosterOlIdsByTeam.has(p.team)) prevRosterOlIdsByTeam.set(p.team, new Set());
+            prevRosterOlIdsByTeam.get(p.team)!.add(p.cfbd_id);
+          }
+          if (nk) {
+            if (!prevRosterOlNamesByTeam.has(p.team)) prevRosterOlNamesByTeam.set(p.team, new Set());
+            prevRosterOlNamesByTeam.get(p.team)!.add(nk);
+          }
+        }
+      }
+    }
+    if (s === maxPriorSeason) {
+      for (const [t, vals] of talentSums.entries()) {
+        prevTeamTalentZ.set(t, mean(vals));
       }
     }
   }
 
-  // 3. Index prior usage (for projected starter score — never let 3-snap backups jump starters!)
-  const usageById = new Map<string, number>();
-  const usageByName = new Map<string, number>();
-  for (const u of priorUsage) {
-    if (u.season !== maxPriorSeason) continue;
-    const val = Number.isFinite(u.overall) ? u.overall : 0;
-    if (u.cfbd_id) usageById.set(u.cfbd_id, Math.max(usageById.get(u.cfbd_id) || 0, val));
-    const nk = normName(u.name);
-    if (nk) usageByName.set(nk, Math.max(usageByName.get(nk) || 0, val));
-  }
-
-  // 4. Index prior defensive stats (season S-1) for front-7 & DB returning continuity + havoc production
-  const defById = new Map<string, EnginePlayerDefStats>();
-  const teamPrevDefTotal = new Map<string, number>();
-  const teamPrevFront7Prod = new Map<string, number>();
-  const teamPrevDbProd = new Map<string, number>();
-
-  for (const d of priorDefStats) {
-    if (d.season !== maxPriorSeason) continue;
-    if (d.cfbd_id) defById.set(d.cfbd_id, d);
-    const totalPlay = d.tot + 2 * d.tfl + 2 * d.sacks + 1.5 * d.pd;
-    teamPrevDefTotal.set(d.team, (teamPrevDefTotal.get(d.team) || 0) + totalPlay);
-    const f7 = d.tfl + 1.5 * d.sacks + 0.5 * d.hur;
-    const db = d.pd + 0.5 * d.tfl;
-    teamPrevFront7Prod.set(d.team, (teamPrevFront7Prod.get(d.team) || 0) + f7);
-    teamPrevDbProd.set(d.team, (teamPrevDbProd.get(d.team) || 0) + db);
-  }
-
-  const returningOffMap = new Map<string, number>();
-  for (const rp of returningProd) {
-    if (rp.season === targetSeason && rp.percent_ppa !== null) {
-      returningOffMap.set(rp.team, clamp(rp.percent_ppa, 0, 1));
-    }
-  }
-
-  // Group target roster by team -> position
-  const teamsSet = new Set(roster.map((p) => p.team));
-  const teams = [...teamsSet].sort();
+  // Fallback team talent mean from targetSeason roster if S-1 roster wasn't provided
   const rosterByTeam = new Map<string, EngineRosterPlayer[]>();
   for (const p of roster) {
     if (!rosterByTeam.has(p.team)) rosterByTeam.set(p.team, []);
     rosterByTeam.get(p.team)!.push(p);
   }
-
-  // 5. Compute raw skill player grades + raw trench/DB roster talent z-scores
-  const skillGradesByTeam = new Map<string, Partial<Record<EnginePositionGroup, SkillPlayerDetail[]>>>();
-  const unitTalentRaw = new Map<string, Partial<Record<EnginePositionGroup, number>>>();
-  const teamRetDefProd = new Map<string, number>();
-  const teamRetFront7 = new Map<string, number>();
-  const teamRetDb = new Map<string, number>();
-  let matchedRecruit = 0;
-  let matchedPriorPpa = 0;
-
-  for (const team of teams) {
-    const players = rosterByTeam.get(team) || [];
-    const byPos = new Map<EnginePositionGroup, EngineRosterPlayer[]>();
-    let retDefNumerator = 0;
-    let retF7 = 0;
-    let retDb = 0;
-
-    for (const p of players) {
-      const pos = normalizeEnginePosition(p.position);
-      if (pos) {
-        if (!byPos.has(pos)) byPos.set(pos, []);
-        byPos.get(pos)!.push(p);
-      }
-      if (p.cfbd_id && defById.has(p.cfbd_id)) {
-        const d = defById.get(p.cfbd_id)!;
-        retDefNumerator += d.tot + 2 * d.tfl + 2 * d.sacks + 1.5 * d.pd;
-        retF7 += d.tfl + 1.5 * d.sacks + 0.5 * d.hur;
-        retDb += d.pd + 0.5 * d.tfl;
-      }
-    }
-
-    const prevDefTot = teamPrevDefTotal.get(team) || 0;
-    teamRetDefProd.set(team, prevDefTot > 0 ? clamp(retDefNumerator / prevDefTot, 0, 1) : 0.5);
-    teamRetFront7.set(team, retF7);
-    teamRetDb.set(team, retDb);
-
-    skillGradesByTeam.set(team, {});
-    unitTalentRaw.set(team, {});
-
-    for (const pos of SKILL_GROUPS) {
-      const groupPlayers = byPos.get(pos) || [];
-      const details: SkillPlayerDetail[] = [];
-      const kPrior = PRIOR_SHRINK_PLAYS[pos];
-
-      for (const p of groupPlayers) {
-        const rec = getSkillRecruitPriorZ(p);
-        if (rec.matched) matchedRecruit++;
-
-        const hist = (p.cfbd_id && ppaById.get(p.cfbd_id)) || ppaByName.get(normName(p.name)) || [];
-        // Prefer exact cfbd_id match; avoid colliding different players on common name if multiple teams
-        const filteredHist = (p.cfbd_id && ppaById.has(p.cfbd_id))
-          ? hist
-          : hist.filter((h) => h.pos === pos && h.team === team);
-
-        let wPlays = 0;
-        let wProdSum = 0;
-        let lastYearPlays = 0;
-        const priorSchools = new Set<string>();
-
-        for (const h of filteredHist) {
-          const lag = targetSeason - h.season;
-          const recW = RECENCY_BY_LAG[lag] ?? 0;
-          if (recW <= 0) continue;
-          const effPlays = h.plays * recW;
-          wPlays += effPlays;
-          wProdSum += h.adjPpaZ * effPlays;
-          if (lag === 1) lastYearPlays += h.plays;
-          priorSchools.add(h.team);
-        }
-
-        if (wPlays > 0) matchedPriorPpa++;
-        // Class-year recruiting decay for unproven upperclassmen (< 50 weighted prior plays):
-        // riding the bench by Year 3+ is real negative signal — decay recruiting priorZ toward 0.
-        let effectivePriorZ = rec.priorZ;
-        if (wPlays < 50 && p.year !== null) {
-          if (p.year >= 4) effectivePriorZ *= 0.10;
-          else if (p.year === 3) effectivePriorZ *= 0.25;
-        }
-        const prodZ = wPlays > 0 ? wProdSum / wPlays : null;
-        const playerZ = prodZ !== null
-          ? (wPlays * prodZ + kPrior * effectivePriorZ) / (wPlays + kPrior)
-          : effectivePriorZ;
-
-        // Projected starter score: combines prior-season usage + prior-year snaps + decayed recruiting prior + class year
-        const usage = (p.cfbd_id && usageById.get(p.cfbd_id)) || 0;
-        const classBoost = p.year != null ? clamp((p.year - 1) * 0.18, 0, 0.54) : 0.18;
-        const snapSignal = Math.log1p(lastYearPlays) * 0.45 + Math.log1p(wPlays) * 0.25;
-        const starterScore = usage * 5.0 + snapSignal + effectivePriorZ * 0.85 + classBoost;
-
-        details.push({
-          name: p.name,
-          team,
-          position: pos,
-          priorSchools: [...priorSchools],
-          year: p.year,
-          weightedPlays: round2(wPlays),
-          priorZ: Math.round(effectivePriorZ * 1000) / 1000,
-          prodZ: prodZ !== null ? Math.round(prodZ * 1000) / 1000 : null,
-          playerZ: Math.round(playerZ * 1000) / 1000,
-          starterScore: Math.round(starterScore * 1000) / 1000,
-          rating: zToRating(playerZ)
-        });
-      }
-
-      details.sort((a, b) => b.starterScore - a.starterScore);
-      skillGradesByTeam.get(team)![pos] = details;
-    }
-
-    for (const pos of TRENCH_DEF_GROUPS) {
-      const groupPlayers = byPos.get(pos) || [];
-      const zs: number[] = [];
-      for (const p of groupPlayers) {
-        const rec = getRecruitPriorZ(p);
-        if (rec.matched) matchedRecruit++;
-        zs.push(rec.priorZ);
-      }
-      zs.sort((a, b) => b - a);
-      const weights = ENGINE_DEPTH_WEIGHTS[pos];
-      const top = zs.slice(0, weights.length);
-      let ws = 0;
-      let sw = 0;
-      for (let i = 0; i < top.length; i++) {
-        ws += top[i] * weights[i];
-        sw += weights[i];
-      }
-      unitTalentRaw.get(team)![pos] = sw > 0 ? ws / sw : UNRANKED_PRIOR_Z;
+  const teams = [...rosterByTeam.keys()].sort();
+  for (const t of teams) {
+    if (!prevTeamTalentZ.has(t)) {
+      const vals = (rosterByTeam.get(t) || []).map((p) => lookupRecruit(p)).filter((r) => r.matched).map((r) => r.basePriorZ);
+      prevTeamTalentZ.set(t, vals.length ? mean(vals) : 0);
     }
   }
 
-  // 6. Standardize unit talent & prior-season team efficiency/havoc metrics across FBS teams
-  const prevCtx = seasonContexts[maxPriorSeason];
-  const stdUnitTalent: Record<EnginePositionGroup, Record<string, number>> = {
-    QB: {}, RB: {}, WR: {}, TE: {}, OL: {}, DL: {}, LB: {}, CB: {}, S: {}
+  // 6. Index raw player stats per (season, team, cfbd_id/normName) — NO inferPlays()!
+  const pKey = (s: number, team: string, id: string | null, name: string) =>
+    id ? `${s}|id:${id}|${team}` : `${s}|n:${normName(name)}|${team}`;
+
+  const passByKey = new Map<string, EnginePlayerPassing>();
+  const rushByKey = new Map<string, EnginePlayerRushing>();
+  const recByKey = new Map<string, EnginePlayerReceiving>();
+  const defByKey = new Map<string, EnginePlayerDefStats>();
+  const ppaByKey = new Map<string, EnginePlayerPpa>();
+  const usageByKey = new Map<string, EnginePlayerUsage>();
+  const earliestStatYrById = new Map<string, number>();
+  const earliestStatYrByName = new Map<string, number>();
+
+  const recordStatYr = (s: number, id: string | null, name: string) => {
+    if (id) {
+      const cur = earliestStatYrById.get(id);
+      if (cur === undefined || s < cur) earliestStatYrById.set(id, s);
+    }
+    const nk = normName(name);
+    if (nk) {
+      const curN = earliestStatYrByName.get(nk);
+      if (curN === undefined || s < curN) earliestStatYrByName.set(nk, s);
+    }
   };
-  for (const pos of TRENCH_DEF_GROUPS) {
-    const vals = teams.map((t) => unitTalentRaw.get(t)?.[pos] ?? UNRANKED_PRIOR_Z);
-    const m = mean(vals);
-    const s = stdDev(vals);
-    teams.forEach((t, i) => { stdUnitTalent[pos][t] = (vals[i] - m) / s; });
+
+  for (const r of priorPassing) {
+    if (r.season < minPriorSeason || r.season > maxPriorSeason) continue;
+    passByKey.set(pKey(r.season, r.team, r.cfbd_id, r.name), r);
+    if (r.att > 0) recordStatYr(r.season, r.cfbd_id, r.name);
+  }
+  for (const r of priorRushing) {
+    if (r.season < minPriorSeason || r.season > maxPriorSeason) continue;
+    rushByKey.set(pKey(r.season, r.team, r.cfbd_id, r.name), r);
+    if (r.car > 0) recordStatYr(r.season, r.cfbd_id, r.name);
+  }
+  for (const r of priorReceiving) {
+    if (r.season < minPriorSeason || r.season > maxPriorSeason) continue;
+    recByKey.set(pKey(r.season, r.team, r.cfbd_id, r.name), r);
+    if (r.rec > 0) recordStatYr(r.season, r.cfbd_id, r.name);
+  }
+  for (const r of priorDefStats) {
+    if (r.season < minPriorSeason || r.season > maxPriorSeason) continue;
+    defByKey.set(pKey(r.season, r.team, r.cfbd_id, r.name), r);
+    if (r.tot > 0 || r.tfl > 0 || r.sacks > 0 || r.pd > 0) recordStatYr(r.season, r.cfbd_id, r.name);
+  }
+  for (const r of priorPpa) {
+    if (r.season < minPriorSeason || r.season > maxPriorSeason) continue;
+    ppaByKey.set(pKey(r.season, r.team, r.cfbd_id, r.name), r);
+  }
+  for (const r of priorUsage) {
+    if (r.season < minPriorSeason || r.season > maxPriorSeason) continue;
+    usageByKey.set(pKey(r.season, r.team, r.cfbd_id, r.name), r);
   }
 
-  const zFromMap = (fn: (team: string) => number | null, invert = false) => {
+  // Build position lookup from prior rosters & PPA rows
+  const posByIdSeason = new Map<string, EnginePositionGroup>();
+  const posByNameTeamSeason = new Map<string, EnginePositionGroup>();
+  for (let s = minPriorSeason; s <= maxPriorSeason; s++) {
+    for (const r of priorRosters[s] || []) {
+      const pos = normalizeEnginePosition(r.position);
+      if (!pos) continue;
+      if (r.cfbd_id) posByIdSeason.set(`${s}|${r.cfbd_id}`, pos);
+      posByNameTeamSeason.set(`${s}|${r.team}|${normName(r.name)}`, pos);
+    }
+  }
+  for (const r of priorPpa) {
+    const pos = normalizeEnginePosition(r.position);
+    if (!pos || r.season < minPriorSeason || r.season > maxPriorSeason) continue;
+    if (r.cfbd_id && !posByIdSeason.has(`${r.season}|${r.cfbd_id}`)) posByIdSeason.set(`${r.season}|${r.cfbd_id}`, pos);
+    const k = `${r.season}|${r.team}|${normName(r.name)}`;
+    if (!posByNameTeamSeason.has(k)) posByNameTeamSeason.set(k, pos);
+  }
+  for (const p of roster) {
+    const pos = normalizeEnginePosition(p.position);
+    if (!pos) continue;
+    if (p.cfbd_id) {
+      for (let s = minPriorSeason; s <= maxPriorSeason; s++) {
+        if (!posByIdSeason.has(`${s}|${p.cfbd_id}`)) posByIdSeason.set(`${s}|${p.cfbd_id}`, pos);
+      }
+    }
+  }
+
+  // 7. Compute per-season standardized player prodZ for each position across [S-3, S-1]
+  const statsById = new Map<string, SeasonPlayerStat[]>();
+  const statsByName = new Map<string, SeasonPlayerStat[]>();
+
+  const pushStat = (rec: SeasonPlayerStat) => {
+    if (rec.cfbd_id) {
+      if (!statsById.has(rec.cfbd_id)) statsById.set(rec.cfbd_id, []);
+      statsById.get(rec.cfbd_id)!.push(rec);
+    }
+    const nk = normName(rec.name);
+    if (nk) {
+      if (!statsByName.has(nk)) statsByName.set(nk, []);
+      statsByName.get(nk)!.push(rec);
+    }
+  };
+
+  for (let s = minPriorSeason; s <= maxPriorSeason; s++) {
+    const ctx = seasonContexts[s];
+    // Team RB carries and team passing totals for market share & relative YPC
+    const teamRbCarries = new Map<string, number>();
+    const teamRbYards = new Map<string, number>();
+    const teamPassYds = new Map<string, number>();
+    const teamComp = new Map<string, number>();
+
+    for (const [k, ts] of teamStatsMap.entries()) {
+      if (ts.season !== s) continue;
+      if (ts.netPassingYards > 0) teamPassYds.set(ts.team, ts.netPassingYards);
+      if (ts.passCompletions > 0) teamComp.set(ts.team, ts.passCompletions);
+    }
+
+    // Collect candidates per position
+    type RawQB = { key: string; team: string; id: string | null; name: string; vol: number; att: number; rushCar: number; usage: number; passPpa: number | null; rushPpa: number | null; rushYpg: number; ypa: number; compPct: number; intRate: number; tdIntRatio: number; games: number };
+    type RawRB = { key: string; team: string; id: string | null; name: string; vol: number; car: number; yds: number; usage: number; rushPpa: number | null; recPpa: number | null; recPg: number; games: number };
+    type RawWRTE = { key: string; team: string; id: string | null; name: string; pos: 'WR' | 'TE'; vol: number; rec: number; yds: number; td: number; usage: number; recPpa: number | null; teamPy: number; teamCmp: number; games: number };
+    type RawDEF = { key: string; team: string; id: string | null; name: string; pos: 'DL' | 'LB' | 'CB' | 'S'; vol: number; usage: number; sacksPg: number; tflPg: number; hurTotPg: number; totPg: number; sacksHurPg: number; pdIntPg: number; pdPg: number; intPg: number; oppOffAdj: number; games: number };
+
+    const qbs: RawQB[] = [];
+    const rbs: RawRB[] = [];
+    const wrs: RawWRTE[] = [];
+    const tes: RawWRTE[] = [];
+    const defs: Record<'DL' | 'LB' | 'CB' | 'S', RawDEF[]> = { DL: [], LB: [], CB: [], S: [] };
+
+    // Union of keys seen in passing/rushing/receiving/usage/ppa
+    const offKeys = new Set<string>([
+      ...passByKey.keys(),
+      ...rushByKey.keys(),
+      ...recByKey.keys(),
+      ...usageByKey.keys()
+    ]);
+
+    for (const k of offKeys) {
+      if (!k.startsWith(`${s}|`)) continue;
+      const pa = passByKey.get(k);
+      const ru = rushByKey.get(k);
+      const rc = recByKey.get(k);
+      const us = usageByKey.get(k);
+      const pp = ppaByKey.get(k);
+      const team = pa?.team ?? ru?.team ?? rc?.team ?? us?.team ?? pp?.team ?? '';
+      if (!team) continue;
+      const id = pa?.cfbd_id ?? ru?.cfbd_id ?? rc?.cfbd_id ?? us?.cfbd_id ?? pp?.cfbd_id ?? null;
+      const name = pa?.name ?? ru?.name ?? rc?.name ?? us?.name ?? pp?.name ?? '';
+      const pos = (id && posByIdSeason.get(`${s}|${id}`))
+        || posByNameTeamSeason.get(`${s}|${team}|${normName(name)}`)
+        || normalizeEnginePosition(us?.position ?? pp?.position)
+        || (pa && pa.att >= 15 ? 'QB' : null);
+      if (!pos) continue;
+
+      const ts = teamStatsMap.get(teamStatsKey(s, team));
+      const games = getTeamGames(s, team);
+      const teamPlays = ts?.offPlays && ts.offPlays > 0 ? ts.offPlays : games * 68;
+      const usageAll = us?.overall ?? 0;
+
+      if (pos === 'QB') {
+        const att = pa?.att ?? 0;
+        const rushCar = ru?.car ?? 0;
+        const vol = (att + rushCar) > 0 ? att + rushCar : Math.round(usageAll * teamPlays);
+        if (vol < 5) continue;
+        const oppPassDefZ = ctx?.avgOppPassDefZ?.[team] ?? ctx?.avgOppDefZ?.[team] ?? 0;
+        const passPpa = pp?.avg_pass != null ? pp.avg_pass + qbAlpha * oppPassDefZ : (pp?.avg_all != null ? pp.avg_all + qbAlpha * oppPassDefZ : null);
+        const ypa = att > 0 ? ((pa?.yds ?? 0) / att) + 0.25 * oppPassDefZ : 0;
+        const compPct = att > 0 ? (pa?.comp ?? 0) / att : 0;
+        const intRate = att > 0 ? (pa?.int ?? 0) / att : 0;
+        const tdIntRatio = ((pa?.td ?? 0) + 1) / ((pa?.int ?? 0) + 1);
+        qbs.push({
+          key: k, team, id, name, vol, att, rushCar, usage: usageAll,
+          passPpa, rushPpa: pp?.avg_rush ?? null, rushYpg: (ru?.yds ?? 0) / games,
+          ypa, compPct, intRate, tdIntRatio, games
+        });
+      } else if (pos === 'RB') {
+        const car = ru?.car ?? 0;
+        const recCount = rc?.rec ?? 0;
+        const vol = (car + recCount) > 0 ? car + recCount : Math.round(usageAll * teamPlays);
+        if (vol < 5) continue;
+        teamRbCarries.set(team, (teamRbCarries.get(team) || 0) + car);
+        teamRbYards.set(team, (teamRbYards.get(team) || 0) + (ru?.yds ?? 0));
+        const oppDefZ = ctx?.avgOppDefZ?.[team] ?? 0;
+        rbs.push({
+          key: k, team, id, name, vol, car, yds: ru?.yds ?? 0, usage: usageAll,
+          rushPpa: pp?.avg_rush != null ? pp.avg_rush + alpha * oppDefZ : (pp?.avg_all != null ? pp.avg_all + alpha * oppDefZ : null),
+          recPpa: pp?.avg_pass != null ? pp.avg_pass + alpha * oppDefZ : null,
+          recPg: recCount / games, games
+        });
+      } else if (pos === 'WR' || pos === 'TE') {
+        const recCount = rc?.rec ?? 0;
+        const vol = Math.round(Math.max(recCount * 1.5, usageAll * teamPlays));
+        if (vol < 5 && recCount < 2) continue;
+        const oppPassDefZ = ctx?.avgOppPassDefZ?.[team] ?? ctx?.avgOppDefZ?.[team] ?? 0;
+        const teamPy = teamPassYds.get(team) ?? Math.max(1500, games * 200);
+        const teamCmp = teamComp.get(team) ?? Math.max(140, games * 18);
+        const obj: RawWRTE = {
+          key: k, team, id, name, pos, vol, rec: recCount, yds: rc?.yds ?? 0, td: rc?.td ?? 0, usage: usageAll,
+          recPpa: pp?.avg_pass != null ? pp.avg_pass + alpha * oppPassDefZ : (pp?.avg_all != null ? pp.avg_all + alpha * oppPassDefZ : null),
+          teamPy, teamCmp, games
+        };
+        if (pos === 'WR') wrs.push(obj);
+        else tes.push(obj);
+      }
+    }
+
+    // Standardize QBs (v3.6: split pass vs rush shrinkage, no prevTeamSupportZ penalty)
+    const qbPassPpaZ = weightedZMap(qbs.filter((q) => q.passPpa !== null && q.att >= 15).map((q) => ({ key: q.key, value: q.passPpa!, weight: q.att })));
+    const qbRushPpaZ = weightedZMap(qbs.filter((q) => q.rushPpa !== null && q.rushCar >= 10).map((q) => ({ key: q.key, value: q.rushPpa!, weight: q.rushCar })));
+    const qbRushYpgZ = weightedZMap(qbs.map((q) => ({ key: q.key, value: q.rushYpg, weight: Math.max(q.rushCar, 5) })));
+    const qbYpaZ = weightedZMap(qbs.filter((q) => q.att >= 15).map((q) => ({ key: q.key, value: q.ypa, weight: q.att })));
+    const qbCompZ = weightedZMap(qbs.filter((q) => q.att >= 15).map((q) => ({ key: q.key, value: q.compPct, weight: q.att })));
+    const qbIntZ = weightedZMap(qbs.filter((q) => q.att >= 15).map((q) => ({ key: q.key, value: -q.intRate, weight: q.att })));
+    const qbTdIntZ = weightedZMap(qbs.filter((q) => q.att >= 15).map((q) => ({ key: q.key, value: q.tdIntRatio, weight: q.att })));
+    for (const q of qbs) {
+      const dualZ = 0.5 * (qbRushPpaZ.get(q.key) ?? 0) + 0.5 * (qbRushYpgZ.get(q.key) ?? 0);
+      const effZ = 0.5 * (qbYpaZ.get(q.key) ?? 0) + 0.5 * (qbCompZ.get(q.key) ?? 0);
+      const toZ = 0.65 * (qbIntZ.get(q.key) ?? 0) + 0.35 * (qbTdIntZ.get(q.key) ?? 0);
+      // Normalized passing composite (0.50 + 0.15 + 0.15 = 0.80 -> reweighted within pass sleeve)
+      const passProdZ = clamp((0.50 * (qbPassPpaZ.get(q.key) ?? 0) + 0.15 * effZ + 0.15 * toZ) / 0.80, -3, 3);
+      const rushProdZ = clamp(dualZ, -3, 3);
+      const prodZ = clamp(0.80 * passProdZ + 0.20 * rushProdZ, -3, 3);
+      pushStat({
+        season: s, team: q.team, cfbd_id: q.id, name: q.name, pos: 'QB',
+        volume: q.vol, usageAll: q.usage, prodZ, games: q.games, rawRec: 0,
+        passAtt: q.att, passProdZ, rushAtt: q.rushCar, rushProdZ
+      });
+    }
+
+    // Standardize RBs (K=100)
+    const rbRushPpaZ = weightedZMap(rbs.filter((r) => r.rushPpa !== null && r.car >= 10).map((r) => ({ key: r.key, value: r.rushPpa!, weight: r.car })));
+    const rbRelYpcRaw = rbs.map((r) => {
+      const totCar = teamRbCarries.get(r.team) || 0;
+      const totYds = teamRbYards.get(r.team) || 0;
+      const otherCar = totCar - r.car;
+      const otherYpc = otherCar >= 15 ? (totYds - r.yds) / otherCar : 4.5;
+      const myYpc = r.car > 0 ? r.yds / r.car : otherYpc;
+      const rel = (myYpc - otherYpc) * (r.car / (r.car + 40));
+      return { key: r.key, value: rel, weight: Math.max(r.car, 5) };
+    });
+    const rbRelYpcZ = weightedZMap(rbRelYpcRaw);
+    const rbShareZ = weightedZMap(rbs.map((r) => ({ key: r.key, value: r.car / Math.max(teamRbCarries.get(r.team) || 1, 1), weight: Math.max(r.vol, 5) })));
+    const rbRecPpaZ = weightedZMap(rbs.filter((r) => r.recPpa !== null).map((r) => ({ key: r.key, value: r.recPpa!, weight: Math.max(r.vol, 5) })));
+    const rbRecPgZ = weightedZMap(rbs.map((r) => ({ key: r.key, value: r.recPg, weight: Math.max(r.vol, 5) })));
+    for (const r of rbs) {
+      const recZ = 0.5 * (rbRecPpaZ.get(r.key) ?? 0) + 0.5 * (rbRecPgZ.get(r.key) ?? 0);
+      const prodZ =
+        0.35 * (rbRushPpaZ.get(r.key) ?? 0) +
+        0.25 * (rbRelYpcZ.get(r.key) ?? 0) +
+        0.25 * (rbShareZ.get(r.key) ?? 0) +
+        0.15 * recZ;
+      pushStat({ season: s, team: r.team, cfbd_id: r.id, name: r.name, pos: 'RB', volume: r.vol, usageAll: r.usage, prodZ: clamp(prodZ, -3, 3), games: r.games, rawRec: 0 });
+    }
+
+    // Standardize WR & TE
+    const standardizePassCatchers = (list: RawWRTE[], pos: 'WR' | 'TE') => {
+      const recPpaZ = weightedZMap(list.filter((w) => w.recPpa !== null && w.rec >= 5).map((w) => ({ key: w.key, value: w.recPpa!, weight: w.vol })));
+      const yardShareZ = weightedZMap(list.map((w) => ({ key: w.key, value: w.yds / Math.max(w.teamPy, 1), weight: Math.max(w.vol, 5) })));
+      const usageAllZ = weightedZMap(list.map((w) => ({ key: w.key, value: w.usage, weight: Math.max(w.vol, 5) })));
+      const recShareZ = weightedZMap(list.map((w) => ({ key: w.key, value: w.rec / Math.max(w.teamCmp, 1), weight: Math.max(w.vol, 5) })));
+      const yprZ = weightedZMap(list.filter((w) => w.rec >= 5).map((w) => ({ key: w.key, value: w.yds / w.rec, weight: w.rec })));
+      const tdRateZ = weightedZMap(list.filter((w) => w.rec >= 5).map((w) => ({ key: w.key, value: w.td / w.rec, weight: w.rec })));
+      for (const w of list) {
+        const usageZ = 0.5 * (usageAllZ.get(w.key) ?? 0) + 0.5 * (recShareZ.get(w.key) ?? 0);
+        const effZ = 0.5 * (yprZ.get(w.key) ?? 0) + 0.5 * (tdRateZ.get(w.key) ?? 0);
+        const prodZ = pos === 'WR'
+          ? 0.35 * (recPpaZ.get(w.key) ?? 0) + 0.40 * (yardShareZ.get(w.key) ?? 0) + 0.15 * usageZ + 0.10 * effZ
+          : 0.40 * (recPpaZ.get(w.key) ?? 0) + 0.35 * (yardShareZ.get(w.key) ?? 0) + 0.25 * usageZ;
+        pushStat({ season: s, team: w.team, cfbd_id: w.id, name: w.name, pos, volume: w.vol, usageAll: w.usage, prodZ: clamp(prodZ, -3, 3), games: w.games, rawRec: w.rec });
+      }
+    };
+    standardizePassCatchers(wrs, 'WR');
+    standardizePassCatchers(tes, 'TE');
+
+    // Defensive players (DL / LB / CB / S)
+    for (const [k, d] of defByKey.entries()) {
+      if (!k.startsWith(`${s}|`)) continue;
+      const pos = (d.cfbd_id && posByIdSeason.get(`${s}|${d.cfbd_id}`))
+        || posByNameTeamSeason.get(`${s}|${d.team}|${normName(d.name)}`);
+      if (!pos || !DEF_GROUPS.includes(pos)) continue;
+      const ints = d.int ?? 0;
+      const solo = d.solo ?? 0;
+      const vol = solo > 0
+        ? solo + 0.5 * Math.max(0, d.tot - solo) + 2 * d.tfl + 2.5 * d.sacks + 2 * d.pd + 3 * ints + d.hur
+        : d.tot + 2 * d.tfl + 2 * d.sacks + 2 * d.pd + 3 * ints + d.hur;
+      if (vol <= 0) continue;
+      const games = getTeamGames(s, d.team);
+      const isSecondary = pos === 'CB' || pos === 'S';
+      const oppOffAdj = isSecondary
+        ? (ctx?.avgOppPassOffZ?.[d.team] ?? ctx?.avgOppOffZ?.[d.team] ?? 0)
+        : (ctx?.avgOppOffZ?.[d.team] ?? 0);
+      defs[pos as 'DL' | 'LB' | 'CB' | 'S'].push({
+        key: k, team: d.team, id: d.cfbd_id, name: d.name, pos: pos as 'DL' | 'LB' | 'CB' | 'S',
+        vol, usage: 0,
+        sacksPg: d.sacks / games,
+        tflPg: d.tfl / games,
+        hurTotPg: (d.hur + d.tot) / games,
+        totPg: d.tot / games,
+        sacksHurPg: (d.sacks + d.hur) / games,
+        pdIntPg: (d.pd + ints) / games,
+        pdPg: d.pd / games,
+        intPg: ints / games,
+        oppOffAdj,
+        games
+      });
+    }
+
+    for (const pos of ['DL', 'LB', 'CB', 'S'] as const) {
+      const list = defs[pos];
+      if (!list.length) continue;
+      const sacksZ = weightedZMap(list.map((d) => ({ key: d.key, value: d.sacksPg, weight: Math.max(d.vol, 5) })));
+      const tflZ = weightedZMap(list.map((d) => ({ key: d.key, value: d.tflPg, weight: Math.max(d.vol, 5) })));
+      const hurTotZ = weightedZMap(list.map((d) => ({ key: d.key, value: d.hurTotPg, weight: Math.max(d.vol, 5) })));
+      const totZ = weightedZMap(list.map((d) => ({ key: d.key, value: d.totPg, weight: Math.max(d.vol, 5) })));
+      const shZ = weightedZMap(list.map((d) => ({ key: d.key, value: d.sacksHurPg, weight: Math.max(d.vol, 5) })));
+      const pdiZ = weightedZMap(list.map((d) => ({ key: d.key, value: d.pdIntPg, weight: Math.max(d.vol, 5) })));
+      const pdZ = weightedZMap(list.map((d) => ({ key: d.key, value: d.pdPg, weight: Math.max(d.vol, 5) })));
+      const intZ = weightedZMap(list.map((d) => ({ key: d.key, value: d.intPg, weight: Math.max(d.vol, 5) })));
+
+      for (const d of list) {
+        let baseProd = 0;
+        if (pos === 'DL') baseProd = 0.45 * (sacksZ.get(d.key) ?? 0) + 0.35 * (tflZ.get(d.key) ?? 0) + 0.20 * (hurTotZ.get(d.key) ?? 0);
+        else if (pos === 'LB') baseProd = 0.35 * (totZ.get(d.key) ?? 0) + 0.35 * (tflZ.get(d.key) ?? 0) + 0.15 * (shZ.get(d.key) ?? 0) + 0.15 * (pdiZ.get(d.key) ?? 0);
+        else if (pos === 'CB') baseProd = 0.45 * (pdZ.get(d.key) ?? 0) + 0.30 * (intZ.get(d.key) ?? 0) + 0.25 * (totZ.get(d.key) ?? 0);
+        // v3.6 Safety: drop raw totPerGameZ (bad defenses inflate safety tackles)
+        else baseProd = 0.45 * (pdZ.get(d.key) ?? 0) + 0.40 * (intZ.get(d.key) ?? 0) + 0.15 * (tflZ.get(d.key) ?? 0);
+        const prodZ = clamp(baseProd + 0.12 * d.oppOffAdj, -3, 3);
+        pushStat({ season: s, team: d.team, cfbd_id: d.id, name: d.name, pos, volume: d.vol, usageAll: 0, prodZ, games: d.games, rawRec: 0 });
+      }
+    }
+  }
+
+  // 8. Team-level S-1 unit efficiency z-scores (OL / DL / LB / CB / S)
+  const zFromTeamFn = (fn: (team: string) => number | null, invert = false) => {
     const raw = teams.map((t) => fn(t));
     const valid = raw.filter((v): v is number => v !== null && Number.isFinite(v));
     const m = mean(valid);
@@ -536,98 +979,444 @@ function inferPlays(r: EnginePlayerPpa): number {
     return out;
   };
 
-  const olLineYardsZ = zFromMap((t) => prevCtx?.advByTeam.get(t)?.off_line_yards ?? null);
-  const olStuffRateZ = zFromMap((t) => prevCtx?.advByTeam.get(t)?.off_stuff_rate ?? null, true);
-  const defHavocF7Z = zFromMap((t) => prevCtx?.advByTeam.get(t)?.def_havoc_front7 ?? null);
-  const defHavocDbZ = zFromMap((t) => prevCtx?.advByTeam.get(t)?.def_havoc_db ?? null);
-  const retF7Z = zFromMap((t) => teamRetFront7.get(t) ?? null);
-  const retDbZ = zFromMap((t) => teamRetDb.get(t) ?? null);
+  const hasSacksAllowedPrev = teamSeasonStats.some(
+    (ts) => ts.season === maxPriorSeason && ts.sacksAllowed !== null && Number.isFinite(ts.sacksAllowed)
+  );
+  const olLineYardsZ = zFromTeamFn((t) => prevCtx?.advByTeam.get(t)?.off_line_yards ?? null);
+  const olPowerSuccessZ = zFromTeamFn((t) => prevCtx?.advByTeam.get(t)?.off_power_success ?? null);
+  const olSackRateZ = hasSacksAllowedPrev
+    ? zFromTeamFn((t) => {
+        const ts = teamStatsMap.get(teamStatsKey(maxPriorSeason, t));
+        if (!ts || ts.sacksAllowed === null || ts.passAttempts <= 0) return null;
+        return ts.sacksAllowed / (ts.passAttempts + ts.sacksAllowed);
+      }, true)
+    : Object.fromEntries(teams.map((t) => [t, 0]));
+  const defStuffRateZ = zFromTeamFn((t) => prevCtx?.advByTeam.get(t)?.def_stuff_rate ?? null);
+  const defHavocF7Z = zFromTeamFn((t) => prevCtx?.advByTeam.get(t)?.def_havoc_front7 ?? null);
+  const defHavocDbZ = zFromTeamFn((t) => prevCtx?.advByTeam.get(t)?.def_havoc_db ?? null);
+  // v3.6: Defensive sack rate (sacks/game from team-season-stats, falling back to summed player sacks/game)
+  const playerDefSacksByTeam = new Map<string, number>();
+  for (const d of priorDefStats) {
+    if (d.season === maxPriorSeason) {
+      playerDefSacksByTeam.set(d.team, (playerDefSacksByTeam.get(d.team) || 0) + (d.sacks || 0));
+    }
+  }
+  const teamSackRateZ = zFromTeamFn((t) => {
+    const games = getTeamGames(maxPriorSeason, t);
+    const ts = teamStatsMap.get(teamStatsKey(maxPriorSeason, t));
+    const sacks = ts && Number.isFinite(ts.sacks) ? ts.sacks : (playerDefSacksByTeam.get(t) ?? null);
+    if (sacks === null) return null;
+    return sacks / games;
+  });
 
-  // 7. Standardize skill unit raw z-scores across FBS teams so all 9 units share the same scale
-  const skillRawZByTeam: Record<string, Partial<Record<EnginePositionGroup, number>>> = {};
+  const olUnitEffZ: Record<string, number> = {};
+  for (const t of teams) {
+    const rushOff = prevCtx?.ridgeRushOffZ[t] ?? 0;
+    olUnitEffZ[t] = hasSacksAllowedPrev
+      ? 0.45 * rushOff + 0.25 * olLineYardsZ[t] + 0.15 * olPowerSuccessZ[t] + 0.15 * olSackRateZ[t]
+      : 0.53 * rushOff + 0.29 * olLineYardsZ[t] + 0.18 * olPowerSuccessZ[t];
+  }
+
+  // Returning production continuity maps
+  const returningOffMap = new Map<string, number>();
+  const returningDefMap = new Map<string, number>();
+  for (const rp of returningProd) {
+    if (rp.season === targetSeason && rp.percent_ppa !== null) {
+      returningOffMap.set(rp.team, clamp(rp.percent_ppa, 0, 1));
+    }
+  }
+  // Estimate S-1 def returning production from returning defensive activity volume
+  const prevDefTotVol = new Map<string, number>();
+  for (const d of priorDefStats) {
+    if (d.season !== maxPriorSeason) continue;
+    const v = d.tot + 2 * d.tfl + 2 * d.sacks + 2 * d.pd;
+    prevDefTotVol.set(d.team, (prevDefTotVol.get(d.team) || 0) + v);
+  }
+
+  // Helper: infer player class year reliably even when CFBD reports year = 1 uniformly
+  let inferredYearCount = 0;
+  const resolveClassYear = (p: EngineRosterPlayer, recruitYear: number | null): number => {
+    const eStat = (p.cfbd_id && earliestStatYrById.get(p.cfbd_id)) ?? earliestStatYrByName.get(normName(p.name));
+    const eRos = (p.cfbd_id && earliestRosterYrById.get(p.cfbd_id)) ?? earliestRosterYrByName.get(normName(p.name));
+    let est = p.year != null && p.year >= 1 && p.year <= 6 ? p.year : 1;
+    let inferred = false;
+    if (recruitYear !== null && recruitYear <= targetSeason) {
+      const y = clamp(targetSeason - recruitYear + 1, 1, 6);
+      if (y > est) { est = y; inferred = true; }
+    }
+    const earliest = [eStat, eRos].filter((x): x is number => x !== undefined);
+    if (earliest.length) {
+      const y = clamp(targetSeason - Math.min(...earliest) + 1, 1, 6);
+      if (y > est) { est = y; inferred = true; }
+    }
+    if (inferred) inferredYearCount++;
+    return est;
+  };
+
+  // 9. Score every rostered player across all 9 positions
+  const detailsByTeamPos = new Map<string, Partial<Record<EnginePositionGroup, SkillPlayerDetail[]>>>();
+  const unitRosterRaw = new Map<string, Partial<Record<EnginePositionGroup, number>>>();
+  const olContinuityByTeam = new Map<string, number>();
+
+  let matchedRecruit = 0;
+  let matchedPriorStats = 0;
+  let matchedPriorPpa = 0;
+  let transfersCount = 0;
+
   for (const team of teams) {
-    skillRawZByTeam[team] = {};
-    for (const pos of SKILL_GROUPS) {
-      const list = skillGradesByTeam.get(team)?.[pos] || [];
-      const weights = ENGINE_DEPTH_WEIGHTS[pos];
-      const top = list.slice(0, weights.length);
-      if (!top.length) {
-        skillRawZByTeam[team][pos] = 0;
-        continue;
+    const players = rosterByTeam.get(team) || [];
+    const byPos = new Map<EnginePositionGroup, EngineRosterPlayer[]>();
+    let retDefNum = 0;
+
+    for (const p of players) {
+      const pos = normalizeEnginePosition(p.position);
+      if (pos) {
+        if (!byPos.has(pos)) byPos.set(pos, []);
+        byPos.get(pos)!.push(p);
       }
+      if (p.cfbd_id) {
+        const dPrev = defByKey.get(pKey(maxPriorSeason, team, p.cfbd_id, p.name));
+        if (dPrev) retDefNum += dPrev.tot + 2 * dPrev.tfl + 2 * dPrev.sacks + 2 * dPrev.pd;
+      }
+    }
+    const defDenom = prevDefTotVol.get(team) || 0;
+    returningDefMap.set(team, defDenom > 0 ? clamp(retDefNum / defDenom, 0, 1) : 0.5);
+
+    detailsByTeamPos.set(team, {});
+    unitRosterRaw.set(team, {});
+    const academy = isServiceAcademy(team);
+
+    for (const pos of [...SKILL_GROUPS, ...DEF_GROUPS]) {
+      const groupPlayers = byPos.get(pos) || [];
+      const details: SkillPlayerDetail[] = [];
+      const baseK = PRIOR_SHRINK_VOL[pos];
+      const isDef = DEF_GROUPS.includes(pos);
+
+      for (const p of groupPlayers) {
+        const rec = lookupRecruit(p);
+        if (rec.matched) matchedRecruit++;
+        const yr = resolveClassYear(p, rec.recruitYear);
+
+        const histRaw = (p.cfbd_id && statsById.get(p.cfbd_id))
+          ? statsById.get(p.cfbd_id)!
+          : (statsByName.get(normName(p.name)) || []).filter((h) => h.pos === pos && h.team === team);
+        const hist = histRaw.filter((h) => h.season >= minPriorSeason && h.season <= maxPriorSeason);
+
+        if (hist.length > 0) matchedPriorStats++;
+        if (p.cfbd_id && priorPpa.some((r) => r.cfbd_id === p.cfbd_id && r.season >= minPriorSeason && r.season <= maxPriorSeason)) {
+          matchedPriorPpa++;
+        }
+
+        let wVol = 0;
+        let wProdSum = 0;
+        let wPassAtt = 0;
+        let wPassProdSum = 0;
+        let wRushAtt = 0;
+        let wRushProdSum = 0;
+        let lastYrVol = 0;
+        let lastYrUsage = 0;
+        let lastYrRec = 0;
+        let mostRecentTeam: string | null = null;
+        let mostRecentSeason = 0;
+        const priorSchools = new Set<string>();
+
+        for (const h of hist) {
+          const lag = targetSeason - h.season;
+          const rw = RECENCY_BY_LAG[lag] ?? 0;
+          if (rw <= 0) continue;
+          const effVol = h.volume * rw;
+          wVol += effVol;
+          wProdSum += h.prodZ * effVol;
+          if (pos === 'QB') {
+            const pAtt = (h.passAtt ?? 0) * rw;
+            const rAtt = (h.rushAtt ?? 0) * rw;
+            if (pAtt > 0) { wPassAtt += pAtt; wPassProdSum += (h.passProdZ ?? h.prodZ) * pAtt; }
+            if (rAtt > 0) { wRushAtt += rAtt; wRushProdSum += (h.rushProdZ ?? 0) * rAtt; }
+          }
+          priorSchools.add(h.team);
+          if (lag === 1) {
+            lastYrVol += h.volume;
+            lastYrUsage = Math.max(lastYrUsage, h.usageAll);
+            lastYrRec += h.rawRec;
+          }
+          if (h.season >= mostRecentSeason) {
+            mostRecentSeason = h.season;
+            mostRecentTeam = h.team;
+          }
+        }
+
+        const prevRosterTeam = (p.cfbd_id && prevTeamById.get(p.cfbd_id)) || mostRecentTeam;
+        const isTransfer = Boolean(prevRosterTeam && prevRosterTeam !== team);
+        if (isTransfer) transfersCount++;
+
+        // Earned Starting Job Bump (pull negative HS recruiting prior 50% toward prior team's talent mean)
+        let priorZ = rec.basePriorZ;
+        const isStarterVol =
+          (pos === 'QB' && lastYrVol >= 150) ||
+          (pos === 'RB' && lastYrVol >= 80) ||
+          ((pos === 'WR' || pos === 'TE') && (lastYrRec >= 30 || lastYrUsage >= 0.12)) ||
+          (isDef && lastYrVol >= 30);
+        if (!academy && priorZ < 0 && isStarterVol) {
+          const pTeam = mostRecentTeam || prevRosterTeam || team;
+          const pTalent = prevTeamTalentZ.get(pTeam) ?? 0;
+          priorZ = 0.5 * priorZ + 0.5 * pTalent;
+        }
+
+        // Class-year Bench Decay toward -0.35 for low-volume players
+        const lowVolThresh = pos === 'QB' ? 60 : isDef ? 18 : 35;
+        if (!academy && wVol < lowVolThresh) {
+          const decayFactor = yr <= 1 ? 1.0 : yr === 2 ? 0.75 : yr === 3 ? 0.30 : 0.10;
+          priorZ = BENCH_DECAY_TARGET + (priorZ - BENCH_DECAY_TARGET) * decayFactor;
+        }
+
+        // v3.6: Low-snap QB starter context — blend 20% of prior-year Ridge pass_off into prior
+        if (pos === 'QB' && wPassAtt < 60) {
+          const teamPassOffZ = clamp(prevCtx?.ridgePassOffZ?.[team] ?? prevCtx?.ridgeOffZ?.[team] ?? 0, -2.5, 2.5);
+          priorZ = 0.80 * priorZ + 0.20 * teamPassOffZ;
+        }
+
+        // Transfer tier translation & transition uncertainty K multiplier
+        const tierPenalty = isTransfer && prevRosterTeam
+          ? 0.25 * clamp(getTierShift(prevRosterTeam, team), -1.5, 1.5)
+          : 0;
+        const kMult = isTransfer && prevRosterTeam ? 1.15 : 1.0;
+
+        let prodZ: number | null;
+        let rawPlayerZ: number;
+        if (pos === 'QB') {
+          const kPass = baseK * kMult; // 180
+          const kRush = QB_RUSH_SHRINK_ATT * kMult; // 70
+          const passProd = wPassAtt > 0 ? clamp(wPassProdSum / wPassAtt - tierPenalty, -3, 3) : null;
+          const rushProd = wRushAtt > 0 ? clamp(wRushProdSum / wRushAtt - tierPenalty, -3, 3) : null;
+          const passZ = passProd !== null
+            ? (wPassAtt * passProd + kPass * priorZ) / (wPassAtt + kPass)
+            : priorZ;
+          const rushZ = rushProd !== null
+            ? (wRushAtt * rushProd + kRush * priorZ) / (wRushAtt + kRush)
+            : priorZ;
+          rawPlayerZ = 0.80 * passZ + 0.20 * rushZ;
+          prodZ = passProd !== null && rushProd !== null
+            ? 0.80 * passProd + 0.20 * rushProd
+            : passProd ?? rushProd;
+        } else {
+          prodZ = wVol > 0 ? clamp(wProdSum / wVol - tierPenalty, -3, 3) : null;
+          const effK = baseK * kMult;
+          rawPlayerZ = prodZ !== null
+            ? (wVol * prodZ + effK * priorZ) / (wVol + effK)
+            : priorZ;
+        }
+
+        // Starter score: prevents low-snap backups from jumping proven starters
+        const classBoost = clamp((yr - 1) * 0.18, 0, 0.54);
+        const snapSignal = Math.log1p(lastYrVol) * 0.50 + Math.log1p(wVol) * 0.25;
+        const starterScore = lastYrUsage * 5.0 + snapSignal + priorZ * 0.80 + classBoost;
+
+        details.push({
+          name: p.name,
+          team,
+          position: pos,
+          priorSchools: [...priorSchools],
+          year: yr,
+          weightedPlays: round2(wVol),
+          priorZ: round3(priorZ),
+          prodZ: prodZ !== null ? round3(prodZ) : null,
+          playerZ: round3(rawPlayerZ), // devBump applied to rotation players below
+          starterScore: round3(starterScore),
+          isTransfer,
+          rating: 75
+        });
+      }
+
+      details.sort((a, b) => b.starterScore - a.starterScore);
+      const weights = ENGINE_DEPTH_WEIGHTS[pos];
+      // Expected age/development bump for players projected in rotation (depth slots or prior vol)
+      for (let i = 0; i < details.length; i++) {
+        if (i < weights.length || details[i].weightedPlays > 0) {
+          details[i].playerZ = round3(details[i].playerZ + devAgeBump(details[i].year ?? 1));
+        }
+      }
+      detailsByTeamPos.get(team)![pos] = details;
+
+      const top = details.slice(0, weights.length);
+      if (!top.length) {
+        unitRosterRaw.get(team)![pos] = academy ? 0 : UNRANKED_PRIOR_Z;
+      } else {
+        let ws = 0;
+        let sw = 0;
+        for (let i = 0; i < top.length; i++) {
+          ws += top[i].playerZ * weights[i];
+          sw += weights[i];
+        }
+        unitRosterRaw.get(team)![pos] = sw > 0 ? ws / sw : 0;
+      }
+    }
+
+    // OL: Pure Unit Engine (roster talent + trench maturity + transfer OL unit credit + OL continuity)
+    {
+      const olPlayers = byPos.get('OL') || [];
+      const prevOlIds = prevRosterOlIdsByTeam.get(team) || new Set<string>();
+      const prevOlNames = prevRosterOlNamesByTeam.get(team) || new Set<string>();
+      const scoredOl = olPlayers.map((p) => {
+        const rec = lookupRecruit(p);
+        if (rec.matched) matchedRecruit++;
+        const yr = resolveClassYear(p, rec.recruitYear);
+        const nk = normName(p.name);
+        const isRetSameTeam = Boolean((p.cfbd_id && prevOlIds.has(p.cfbd_id)) || (nk && prevOlNames.has(nk)));
+        const prevTeam = (p.cfbd_id && prevTeamById.get(p.cfbd_id)) || prevTeamByName.get(nk) || null;
+        const isTransfer = Boolean(prevTeam && prevTeam !== team);
+        if (isTransfer) transfersCount++;
+
+        let olScore = rec.basePriorZ;
+        if (isTransfer && prevTeam && olUnitEffZ[prevTeam] !== undefined) {
+          // Credit incoming OL transfer with previous team's S-1 OL unit efficiency (tierShift adjusted)
+          const shift = getTierShift(prevTeam, team);
+          olScore = 0.65 * clamp(olUnitEffZ[prevTeam] - 0.25 * clamp(shift, -1.5, 1.5), -2.5, 2.5) + 0.35 * rec.basePriorZ;
+        }
+        const maturity = olMaturityBump(yr);
+        return { score: olScore + maturity, isRetSameTeam };
+      }).sort((a, b) => b.score - a.score);
+
+      const olW = ENGINE_DEPTH_WEIGHTS.OL;
+      const topOl = scoredOl.slice(0, olW.length);
       let ws = 0;
       let sw = 0;
-      for (let i = 0; i < top.length; i++) {
-        ws += top[i].playerZ * weights[i];
-        sw += weights[i];
+      let retCount = 0;
+      for (let i = 0; i < topOl.length; i++) {
+        ws += topOl[i].score * olW[i];
+        sw += olW[i];
+        if (topOl[i].isRetSameTeam) retCount++;
       }
-      skillRawZByTeam[team][pos] = sw > 0 ? ws / sw : 0;
+      unitRosterRaw.get(team)!.OL = sw > 0 ? ws / sw : (academy ? 0 : UNRANKED_PRIOR_Z);
+      const top8RetPct = topOl.length > 0 ? retCount / topOl.length : 0.5;
+      const offRet = returningOffMap.get(team) ?? 0.5;
+      olContinuityByTeam.set(team, clamp(0.5 * offRet + 0.5 * top8RetPct, 0, 1));
     }
   }
-  const stdSkillUnit: Record<EnginePositionGroup, Record<string, number>> = {
-    QB: {}, RB: {}, WR: {}, TE: {}, OL: {}, DL: {}, LB: {}, CB: {}, S: {}
-  };
-  for (const pos of SKILL_GROUPS) {
-    const vals = teams.map((t) => skillRawZByTeam[t]?.[pos] ?? 0);
+
+  // 10. Standardize roster-level unit raw scores across FBS
+  const stdRosterUnit = {} as Record<EnginePositionGroup, Record<string, number>>;
+  for (const pos of ALL_GROUPS) {
+    const vals = teams.map((t) => unitRosterRaw.get(t)?.[pos] ?? 0);
     const m = mean(vals);
     const s = stdDev(vals);
-    teams.forEach((t, i) => { stdSkillUnit[pos][t] = (vals[i] - m) / s; });
+    stdRosterUnit[pos] = {};
+    teams.forEach((t, i) => { stdRosterUnit[pos][t] = (vals[i] - m) / s; });
   }
 
-  // Assemble final 0–100 position grades per team
-  const ratingsByTeam: Record<string, EnginePositionRatings> = {};
-  const qbLeaderboard: SkillPlayerDetail[] = [];
+  // 11. Blend roster grades + prior unit efficiency (scaled by continuity) + program dev residuals
+  const rawFinalUnit = {} as Record<EnginePositionGroup, Record<string, number>>;
+  for (const pos of ALL_GROUPS) rawFinalUnit[pos] = {};
 
   for (const team of teams) {
-    const ratings = {} as EnginePositionRatings;
-
-    // Skill groups: standardized across FBS onto UNIT_RATING_MEAN ± UNIT_RATING_STD
-    for (const pos of SKILL_GROUPS) {
-      const list = skillGradesByTeam.get(team)?.[pos] || [];
-      ratings[pos] = zToRating(stdSkillUnit[pos][team]);
-      if (pos === 'QB' && list[0]) {
-        qbLeaderboard.push({ ...list[0], rating: ratings.QB });
-      }
-    }
-
-    // Trench & DB units: blend roster talent z-score with prior-season opponent-adjusted unit perf + havoc
-    // scaled by returning production continuity (high turnover -> more talent; high continuity -> more unit perf).
-    // For service academies (Air Force, Army, Navy), weight 85% prior-season unit efficiency + 15% recruiting stars.
-    const offRet = returningOffMap.get(team) ?? 0.5;
-    const defRet = teamRetDefProd.get(team) ?? 0.5;
     const academy = isServiceAcademy(team);
-    const offContWeight = academy ? 0.85 : clamp(0.15 + offRet * 0.45, 0.15, 0.60);
-    const defContWeight = academy ? 0.85 : clamp(0.15 + defRet * 0.45, 0.15, 0.60);
+    const defRet = returningDefMap.get(team) ?? 0.5;
+    const olCont = olContinuityByTeam.get(team) ?? 0.5;
+    const defContW = academy ? 0.85 : clamp(0.20 + defRet * 0.45, 0.20, 0.65);
+    // v3.6 Safety: lean heavier on prior pass_def + DB havoc + recruiting prior
+    const sDefContW = academy ? 0.85 : clamp(0.35 + defRet * 0.40, 0.35, 0.75);
+    const olContW = academy ? 0.85 : clamp(0.25 + olCont * 0.45, 0.25, 0.70);
 
-    const prevRushOffZ = prevCtx?.ridgeRushOffZ[team] ?? 0;
     const prevRushDefZ = prevCtx?.ridgeRushDefZ[team] ?? 0;
     const prevPassDefZ = prevCtx?.ridgePassDefZ[team] ?? 0;
 
-    const olPerfZ = 0.50 * prevRushOffZ + 0.30 * olLineYardsZ[team] + 0.20 * olStuffRateZ[team];
-    const dlPerfZ = 0.45 * prevRushDefZ + 0.30 * defHavocF7Z[team] + 0.25 * retF7Z[team];
-    const lbPerfZ = 0.50 * prevRushDefZ + 0.25 * defHavocF7Z[team] + 0.25 * retF7Z[team];
-    const cbPerfZ = 0.50 * prevPassDefZ + 0.30 * defHavocDbZ[team] + 0.20 * retDbZ[team];
-    const sPerfZ = 0.55 * prevPassDefZ + 0.25 * defHavocDbZ[team] + 0.20 * retDbZ[team];
+    // Skill groups (pure player-engine depth-weighted)
+    for (const pos of SKILL_GROUPS) {
+      rawFinalUnit[pos][team] = stdRosterUnit[pos][team];
+    }
 
-    ratings.OL = zToRating((1 - offContWeight) * stdUnitTalent.OL[team] + offContWeight * olPerfZ);
-    ratings.DL = zToRating((1 - defContWeight) * stdUnitTalent.DL[team] + defContWeight * dlPerfZ);
-    ratings.LB = zToRating((1 - defContWeight) * stdUnitTalent.LB[team] + defContWeight * lbPerfZ);
-    ratings.CB = zToRating((1 - defContWeight) * stdUnitTalent.CB[team] + defContWeight * cbPerfZ);
-    ratings.S = zToRating((1 - defContWeight) * stdUnitTalent.S[team] + defContWeight * sPerfZ);
+    // v3.6 DL: blend rush def + pass def + team defensive sack rate + front-7 havoc
+    const dlPerf = 0.35 * prevRushDefZ + 0.25 * prevPassDefZ + 0.20 * teamSackRateZ[team] + 0.20 * defHavocF7Z[team];
+    const lbPerf = 0.65 * prevRushDefZ + 0.35 * defHavocF7Z[team];
+    const cbPerf = 0.65 * prevPassDefZ + 0.35 * defHavocDbZ[team];
+    const sPerf = 0.65 * prevPassDefZ + 0.35 * defHavocDbZ[team];
 
-    ratingsByTeam[team] = ratings;
+    rawFinalUnit.DL[team] = (1 - defContW) * stdRosterUnit.DL[team] + defContW * dlPerf + 0.15 * (progRushDefDevZ.get(team) ?? 0);
+    rawFinalUnit.LB[team] = (1 - defContW) * stdRosterUnit.LB[team] + defContW * lbPerf + 0.15 * (progRushDefDevZ.get(team) ?? 0);
+    rawFinalUnit.CB[team] = (1 - defContW) * stdRosterUnit.CB[team] + defContW * cbPerf + 0.15 * (progPassDefDevZ.get(team) ?? 0);
+    rawFinalUnit.S[team] = (1 - sDefContW) * stdRosterUnit.S[team] + sDefContW * sPerf + 0.15 * (progPassDefDevZ.get(team) ?? 0);
+
+    // OL pure unit blend + 0.15 * progRushOffDevZ
+    rawFinalUnit.OL[team] = (1 - olContW) * stdRosterUnit.OL[team] + olContW * olUnitEffZ[team] + 0.15 * (progRushOffDevZ.get(team) ?? 0);
   }
 
-  qbLeaderboard.sort((a, b) => b.rating - a.rating);
+  // Final standardization across FBS onto empirical On3 position std dev scale (centered at 75)
+  const ratingsByTeam: Record<string, EnginePositionRatings> = {};
+  for (const t of teams) ratingsByTeam[t] = {} as EnginePositionRatings;
+
+  for (const pos of ALL_GROUPS) {
+    const vals = teams.map((t) => rawFinalUnit[pos][t]);
+    const m = mean(vals);
+    const s = stdDev(vals);
+    teams.forEach((t, i) => {
+      const z = (vals[i] - m) / s;
+      ratingsByTeam[t][pos] = zToUnitRating(z, pos, inputs.ratingStdOverride);
+    });
+  }
+
+  // v3.6: Standardize the 4 rolled-up unit talent ratings across FBS to eliminate √N variance compression!
+  const rawUnits = {
+    rushOff: teams.map((t) => { const p = ratingsByTeam[t]; return 0.45 * p.RB + 0.55 * p.OL; }),
+    passOff: teams.map((t) => { const p = ratingsByTeam[t]; return 0.40 * p.QB + 0.25 * p.WR + 0.10 * p.TE + 0.25 * p.OL; }),
+    rushDef: teams.map((t) => { const p = ratingsByTeam[t]; return 0.55 * p.DL + 0.45 * p.LB; }),
+    passDef: teams.map((t) => { const p = ratingsByTeam[t]; return 0.30 * p.DL + 0.40 * p.CB + 0.30 * p.S; })
+  };
+  const unitMeans = {
+    rushOff: mean(rawUnits.rushOff),
+    passOff: mean(rawUnits.passOff),
+    rushDef: mean(rawUnits.rushDef),
+    passDef: mean(rawUnits.passDef)
+  };
+  const unitStds = {
+    rushOff: stdDev(rawUnits.rushOff),
+    passOff: stdDev(rawUnits.passOff),
+    rushDef: stdDev(rawUnits.rushDef),
+    passDef: stdDev(rawUnits.passDef)
+  };
+  const unitRatingsByTeam: Record<string, EngineUnitRatings> = {};
+  teams.forEach((t, i) => {
+    unitRatingsByTeam[t] = {
+      rushOff: round2(clamp(unitMean + ((rawUnits.rushOff[i] - unitMeans.rushOff) / unitStds.rushOff) * unitStd, 45, 99)),
+      passOff: round2(clamp(unitMean + ((rawUnits.passOff[i] - unitMeans.passOff) / unitStds.passOff) * unitStd, 45, 99)),
+      rushDef: round2(clamp(unitMean + ((rawUnits.rushDef[i] - unitMeans.rushDef) / unitStds.rushDef) * unitStd, 45, 99)),
+      passDef: round2(clamp(unitMean + ((rawUnits.passDef[i] - unitMeans.passDef) / unitStds.passDef) * unitStd, 45, 99))
+    };
+  });
+
+  // 12. Build sanity-check leaderboards (individual rating mapped onto same position scale)
+  const buildLeaderboard = (pos: EnginePositionGroup, useTeamUnit = false): SkillPlayerDetail[] => {
+    const allTop: SkillPlayerDetail[] = [];
+    for (const team of teams) {
+      const list = detailsByTeamPos.get(team)?.[pos] || [];
+      if (list[0]) allTop.push(list[0]);
+    }
+    const vals = allTop.map((p) => p.playerZ);
+    const m = mean(vals);
+    const s = stdDev(vals);
+    for (const p of allTop) {
+      const z = (p.playerZ - m) / s;
+      p.rating = useTeamUnit ? ratingsByTeam[p.team][pos] : zToUnitRating(z, pos, inputs.ratingStdOverride);
+    }
+    allTop.sort((a, b) => b.rating - a.rating);
+    return allTop;
+  };
 
   return {
     season: targetSeason,
     ratingsByTeam,
-    qbLeaderboard,
+    unitRatingsByTeam,
+    qbLeaderboard: buildLeaderboard('QB', true),
+    rbLeaderboard: buildLeaderboard('RB'),
+    wrLeaderboard: buildLeaderboard('WR'),
+    teLeaderboard: buildLeaderboard('TE'),
+    dlLeaderboard: buildLeaderboard('DL'),
     teamMatchStats: {
       rosterCount: roster.length,
       matchedRecruit,
-      matchedPriorPpa
+      matchedPriorStats,
+      matchedPriorPpa,
+      inferredYears: inferredYearCount,
+      transfers: transfersCount,
+      hasSacksAllowedPrev
     }
   };
 }

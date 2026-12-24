@@ -108,6 +108,8 @@ export type RatingOptions = {
   };
   /** Phase 3: optional CFBD Player Engine position grades keyed by team (overrides On3 roster-derived position ratings). */
   positionRatingsOverride?: Record<string, Partial<PositionRatings>>;
+  /** Phase 3 v3.6: optional standardized unit-level talent overrides keyed by team. */
+  unitTalentOverride?: Record<string, { rushOff?: number; passOff?: number; rushDef?: number; passDef?: number }>;
   returningProduction?: Record<string, {
   ret_prod: number;
   off_ret:  number;
@@ -241,21 +243,22 @@ export function calculateTeamRatings(
     const offPerfSplit     = performanceSplit
     const defPerfSplit     = performanceSplit
     const positionRatings = positions || null;
+    const unitOverride = options.unitTalentOverride?.[team];
     const fallbackTalentRating = zToRating(talentZ[team] || 0);
-    const rushOffTalent = positionRatings
+    const rushOffTalent = unitOverride?.rushOff ?? (positionRatings
       ? positionRatings.RB * 0.45 + positionRatings.OL * 0.55
-      : fallbackTalentRating;
-    const passOffTalent = positionRatings
+      : fallbackTalentRating);
+    const passOffTalent = unitOverride?.passOff ?? (positionRatings
       ? positionRatings.QB * 0.40 + positionRatings.WR * 0.25 + positionRatings.TE * 0.10 + positionRatings.OL * 0.25
-      : fallbackTalentRating;
-    const rushDefTalent = positionRatings
+      : fallbackTalentRating);
+    const rushDefTalent = unitOverride?.rushDef ?? (positionRatings
       ? positionRatings.DL * 0.55 + positionRatings.LB * 0.45
-      : fallbackTalentRating;
-    const passDefTalent = positionRatings
+      : fallbackTalentRating);
+    const passDefTalent = unitOverride?.passDef ?? (positionRatings
       ? positionRatings.DL * 0.30 + positionRatings.CB * 0.40 + positionRatings.S * 0.30
-      : fallbackTalentRating;
+      : fallbackTalentRating);
 
-    const hasPositionTalent = Boolean(positionRatings);
+    const hasPositionTalent = Boolean(positionRatings || unitOverride);
     const rushOffBase = blendTalentWithPerformance(
       rushOffTalent,
       zToRating(zRushOff[index]),

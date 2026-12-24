@@ -66,6 +66,13 @@ export type CfbdCoach = {
   seasons?: CfbdCoachSeason[];
 };
 
+export type CfbdTalent = {
+  year: number;
+  team?: string;
+  school?: string;
+  talent: number;
+};
+
 export class CfbdClient {
   private readonly apiKey: string;
   private readonly baseUrl: string;
@@ -107,6 +114,11 @@ export class CfbdClient {
 
   async getCoaches(year: number) {
     return this.request<CfbdCoach[]>(`/coaches?year=${year}`);
+  }
+
+  async getTalent(year?: number) {
+    const path = year ? `/talent?year=${year}` : '/talent';
+    return this.request<CfbdTalent[]>(path);
   }
 
   async getSeasonGamesAndPostseason(year: number) {

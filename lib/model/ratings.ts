@@ -1,10 +1,15 @@
 import type { CoachInfluence, Rating } from './types';
+import type { CoachVotRating } from './coach-vot';
+import { fitWeightedRidge, type RidgeObservation } from './ridge';
 
 export type RawTeamGameStat = {
   season: number;
   week: number;
   team: string;
   opponent: string;
+  cfbd_game_id?: number | string | null;
+  is_home?: boolean | null;
+  neutral_site?: boolean | null;
   ppa_off: number | null;
   ppa_def: number | null;
   success_off: number | null;
@@ -89,6 +94,18 @@ export type RatingOptions = {
   performanceTrust?: number;
   coaches?: RawCoachConfig[];
   coachInfluence?: CoachInfluence;
+  /** Phase 2A: use weighted Ridge Regression opponent adjustment instead of iterative adjustment. */
+  useRidge?: boolean;
+  /** Ridge L2 penalty (lambda) applied to team Off/Def coefficients (intercept & HFA unpenalized). */
+  ridgeLambda?: number;
+  /** Phase 2A: objective point-in-time Coach VOT ratings keyed by team (replaces manual coach boosts when provided). */
+  coachVot?: Record<string, CoachVotRating>;
+  /** Scaling multipliers from VOT z-score residuals to rating points. */
+  coachVotScale?: {
+    offScale: number;
+    defScale: number;
+    netScale: number;
+  };
   returningProduction?: Record<string, {
   ret_prod: number;
   off_ret:  number;
@@ -154,7 +171,9 @@ export function calculateTeamRatings(
   );
   if (!teams.length) return [];
 
-  const adjusted = opponentAdjust(rawRatings, rows, seasonBaseWeight, iterations);
+  const adjusted = options.useRidge
+    ? ridgeAdjust(teams, rows, seasonBaseWeight, maxSeason, maxWeekBySeason, options.ridgeLambda ?? 10)
+    : opponentAdjust(rawRatings, rows, seasonBaseWeight, iterations);
   const talentZ = zScoreByTeam(teams, talentScores);
 
   const zPpaOff = zScore(teams.map((team) => adjusted.off[team]));
@@ -252,9 +271,23 @@ export function calculateTeamRatings(
       ratingWeek
     );
     const coachActive = isCoachActiveForSeason(coach, season);
-    const offenseCoachBoost = coachActive ? coachScaleBoost(coach.offenseRating, coachInfluence.offenseBoost) : 0;
-    const defenseCoachBoost = coachActive ? coachScaleBoost(coach.defenseRating, coachInfluence.defenseBoost) : 0;
-    const developmentBoost = coachActive ? DEVELOPMENT_SCORE[coach.developmentRating] * coachInfluence.developmentBoost : 0;
+    const vot = options.coachVot?.[team];
+    const votScale = options.coachVotScale;
+    const offenseCoachBoost = vot && votScale
+      ? vot.offVot * votScale.offScale
+      : coachActive
+        ? coachScaleBoost(coach.offenseRating, coachInfluence.offenseBoost)
+        : 0;
+    const defenseCoachBoost = vot && votScale
+      ? vot.defVot * votScale.defScale
+      : coachActive
+        ? coachScaleBoost(coach.defenseRating, coachInfluence.defenseBoost)
+        : 0;
+    const developmentBoost = vot && votScale
+      ? vot.netVot * votScale.netScale
+      : coachActive
+        ? DEVELOPMENT_SCORE[coach.developmentRating] * coachInfluence.developmentBoost
+        : 0;
     const rushOff = clampRating(rushOffBase + offenseCoachBoost);
     const passOff = clampRating(passOffBase + offenseCoachBoost);
     const rushDef = clampRating(rushDefBase + defenseCoachBoost);
@@ -656,6 +689,72 @@ function opponentAdjust(
   }
 
   return { off, def, sucOff, sucDef, ppdOff, ppdDef, rushOff, rushDef, passOff, passDef };
+}
+
+function ridgeAdjust(
+  teams: string[],
+  rows: RawTeamGameStat[],
+  seasonBaseWeight: Map<number, number>,
+  maxSeason: number,
+  maxWeekBySeason: Record<number, number>,
+  lambda: number
+) {
+  const obsPpa: RidgeObservation[] = [];
+  const obsSuc: RidgeObservation[] = [];
+  const obsPpd: RidgeObservation[] = [];
+  const obsRush: RidgeObservation[] = [];
+  const obsPass: RidgeObservation[] = [];
+  const seen = new Set<string>();
+
+  for (const row of rows) {
+    if (!row.team || !row.opponent) continue;
+    const key = row.cfbd_game_id != null
+      ? `${row.cfbd_game_id}|${row.team}|${row.opponent}`
+      : `${row.season}|${row.week}|${row.team}|${row.opponent}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+
+    const sw = seasonBaseWeight.get(row.season) || 1;
+    const maxWeek = maxWeekBySeason[row.season] || 1;
+    const momentumW = row.season === maxSeason && maxWeek > 1 ? 1 + ((row.week - 1) / (maxWeek - 1)) : 1;
+    // Ridge solves opponent strength simultaneously — no ad-hoc oppQuality weight.
+    const weight = sw * momentumW;
+    const siteIndicator = row.neutral_site ? 0 : row.is_home === true ? 1 : row.is_home === false ? -1 : 0;
+
+    const ppa = asNumber(row.ppa_off);
+    if (ppa !== null) obsPpa.push({ offTeam: row.team, defTeam: row.opponent, value: ppa, weight, siteIndicator });
+
+    const suc = asNumber(row.success_off);
+    if (suc !== null) obsSuc.push({ offTeam: row.team, defTeam: row.opponent, value: suc, weight, siteIndicator });
+
+    const ppd = asNumber(row.pts_per_drive_off);
+    if (ppd !== null) obsPpd.push({ offTeam: row.team, defTeam: row.opponent, value: ppd, weight, siteIndicator });
+
+    const rush = asNumber(row.rush_ppa_off);
+    if (rush !== null) obsRush.push({ offTeam: row.team, defTeam: row.opponent, value: rush, weight, siteIndicator });
+
+    const pass = asNumber(row.pass_ppa_off);
+    if (pass !== null) obsPass.push({ offTeam: row.team, defTeam: row.opponent, value: pass, weight, siteIndicator });
+  }
+
+  const fPpa = fitWeightedRidge(teams, obsPpa, lambda);
+  const fSuc = fitWeightedRidge(teams, obsSuc, lambda);
+  const fPpd = fitWeightedRidge(teams, obsPpd, lambda);
+  const fRush = fitWeightedRidge(teams, obsRush, lambda);
+  const fPass = fitWeightedRidge(teams, obsPass, lambda);
+
+  return {
+    off: fPpa.off,
+    def: fPpa.def,
+    sucOff: fSuc.off,
+    sucDef: fSuc.def,
+    ppdOff: fPpd.off,
+    ppdDef: fPpd.def,
+    rushOff: fRush.off,
+    rushDef: fRush.def,
+    passOff: fPass.off,
+    passDef: fPass.def
+  };
 }
 
 function addWeighted(target: any, offKey: string, defKey: string, weightKey: string, offValue: unknown, defValue: unknown, weight: number) {

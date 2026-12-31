@@ -198,6 +198,32 @@ export type PlayerDepthRecord = {
   isTransfer: boolean;
   prevTeam: string | null;
   depthRank: number;
+  isStarter: boolean;
+  conference?: string | null;
+};
+
+export const DEPTH_CHART_CAPS: Record<EnginePositionGroup, number> = {
+  QB: 3,
+  RB: 4,
+  WR: 6,
+  TE: 3,
+  OL: 8,
+  DL: 8,
+  LB: 6,
+  CB: 6,
+  S: 4
+};
+
+export const STARTER_SLOTS: Record<EnginePositionGroup, number> = {
+  QB: 1,
+  RB: 1,
+  WR: 3,
+  TE: 1,
+  OL: 5,
+  DL: 4,
+  LB: 3,
+  CB: 2,
+  S: 2
 };
 
 export type PlayerEngineResult = {
@@ -1293,8 +1319,32 @@ export function buildPlayerEngineRatings(inputs: PlayerEngineInputs): PlayerEngi
           olScore = 0.65 * clamp(olUnitEffZ[prevTeam] - 0.25 * clamp(shift, -1.5, 1.5), -2.5, 2.5) + 0.35 * rec.basePriorZ;
         }
         const maturity = olMaturityBump(yr);
-        return { score: olScore + maturity, isRetSameTeam };
+        return {
+          score: olScore + maturity,
+          isRetSameTeam,
+          player: p,
+          year: yr,
+          priorZ: olScore,
+          prevTeam: isTransfer ? prevTeam : null,
+          isTransfer
+        };
       }).sort((a, b) => b.score - a.score);
+
+      detailsByTeamPos.get(team)!.OL = scoredOl.map((entry) => ({
+        name: entry.player.name,
+        cfbdId: entry.player.cfbd_id ?? null,
+        team,
+        position: 'OL' as const,
+        priorSchools: entry.prevTeam ? [entry.prevTeam] : [],
+        year: entry.year,
+        weightedPlays: 0,
+        priorZ: round3(entry.priorZ),
+        prodZ: null,
+        playerZ: round3(entry.score),
+        starterScore: round3(entry.score),
+        isTransfer: entry.isTransfer,
+        rating: 75
+      }));
 
       const olW = ENGINE_DEPTH_WEIGHTS.OL;
       const topOl = scoredOl.slice(0, olW.length);
@@ -1420,13 +1470,16 @@ export function buildPlayerEngineRatings(inputs: PlayerEngineInputs): PlayerEngi
     return allTop;
   };
 
-  // Build top depth-chart player rows per team/position (UI showcase + Supabase player_ratings)
-  const depthCaps: Partial<Record<EnginePositionGroup, number>> = {
-    QB: 2, RB: 3, WR: 5, TE: 2, DL: 6, LB: 5, CB: 5, S: 3
-  };
+  // Build full 9-position depth-chart player rows per team/position (UI showcase + Supabase player_ratings)
   const depthChartPlayers: PlayerDepthRecord[] = [];
-  for (const pos of [...SKILL_GROUPS, ...DEF_GROUPS]) {
-    const cap = depthCaps[pos] ?? 2;
+  const confLookup = new Map<string, string>();
+  const targetConfs = teamConferences[targetSeason] || [];
+  for (const tc of targetConfs) {
+    if (tc.school && tc.conference) confLookup.set(tc.school, tc.conference);
+  }
+  for (const pos of ALL_GROUPS) {
+    const cap = DEPTH_CHART_CAPS[pos];
+    const starterLimit = STARTER_SLOTS[pos];
     const pool: SkillPlayerDetail[] = [];
     for (const team of teams) {
       const list = detailsByTeamPos.get(team)?.[pos] || [];
@@ -1442,6 +1495,7 @@ export function buildPlayerEngineRatings(inputs: PlayerEngineInputs): PlayerEngi
     }
     for (const team of teams) {
       const list = (detailsByTeamPos.get(team)?.[pos] || []).slice(0, cap);
+      const conference = confLookup.get(team) ?? null;
       list.forEach((p, idx) => {
         const prevTeam = p.isTransfer ? (p.priorSchools.find((sc) => sc !== team) ?? p.priorSchools[0] ?? null) : null;
         depthChartPlayers.push({
@@ -1457,7 +1511,9 @@ export function buildPlayerEngineRatings(inputs: PlayerEngineInputs): PlayerEngi
           prodZ: p.prodZ,
           isTransfer: p.isTransfer,
           prevTeam,
-          depthRank: idx + 1
+          depthRank: idx + 1,
+          isStarter: idx < starterLimit,
+          conference
         });
       });
     }

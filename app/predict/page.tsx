@@ -8,20 +8,10 @@ export default async function PredictPage() {
 
   return (
     <>
-      <header className="page-hero">
+      <header className="page-hero compact-hero">
         <div>
-          <div className="eyebrow">Matchup Lab</div>
-          <h2>Build a custom game projection.</h2>
-          <p className="page-subtitle">
-            Pick a season, choose two teams, set the site, and the model returns the spread, score estimate, win probability, and matchup edges.
-          </p>
-        </div>
-        <div className="page-hero-actions">
-          <span className="summary-tile">
-            <span>Available Seasons</span>
-            <strong>{data.seasons.length}</strong>
-            <small>{data.selectedSeason ?? '-'} loaded first</small>
-          </span>
+          <h2>Matchup Lab</h2>
+          <p className="page-subtitle">Projected spreads, win probabilities, and point-by-point breakdowns.</p>
         </div>
       </header>
       <MatchupPredictor data={data} />

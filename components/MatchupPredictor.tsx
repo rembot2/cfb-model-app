@@ -1,6 +1,9 @@
 'use client';
 
 import { useMemo, useState } from 'react';
+import { MatchupWaterfall } from './MatchupWaterfall';
+import { buildMatchupWaterfall } from '@/lib/model/waterfall';
+import type { MlFeatureName } from '@/lib/model/ml-predict';
 
 type PredictorData = {
   seasons: number[];
@@ -12,6 +15,7 @@ type PredictionResponse = {
   ok: boolean;
   error?: string;
   season?: number;
+  site?: 'teamA' | 'teamB' | 'neutral';
   teamA?: string;
   teamB?: string;
   homeTeam?: string;
@@ -20,11 +24,13 @@ type PredictionResponse = {
     isRealMatchupMl: boolean;
     homeFieldPoints: number;
     mlSpread: string | null;
+    mlHomeMarginRaw?: number;
     mlTeamAMargin: number | null;
     mlWinProbHome: number | null;
-    /** The spread actually shown as the headline — ML when available, else formula. */
+    featureContributions?: Partial<Record<MlFeatureName, number>>;
+    openingHomeSpread?: number | null;
+    vegasSpread?: string | null;
     spread: string;
-    /** Formula-only spread, always present, used for the secondary comparison line. */
     formulaSpread: string;
     formulaTeamAMargin: number;
     predictedWinner: string;
@@ -41,22 +47,10 @@ type PredictionResponse = {
     compositeAdv: number;
     weightedRatingGap: number;
     modelHomeMargin: number;
-    homePassRate: number;
-    awayPassRate: number;
     scoreProjection: {
       projectedTotal: number;
       paceFactor: number;
-      teamAExpected: number;
-      teamBExpected: number;
       mode: 'preseason' | 'full-season';
-      explanation: string;
-    };
-    winCalibration: {
-      spreadProbability: number;
-      empiricalProbability: number | null;
-      similarGames: number;
-      coachAdjustment: number;
-      finalProbability: number;
     };
   };
   ratings?: Record<string, {
@@ -93,7 +87,7 @@ export function MatchupPredictor({ data }: { data: PredictorData }) {
 
   async function predict() {
     setBusy(true);
-    setStatus('Calculating matchup...');
+    setStatus('Running...');
     try {
       const response = await fetch('/api/predict', {
         method: 'POST',
@@ -115,13 +109,6 @@ export function MatchupPredictor({ data }: { data: PredictorData }) {
   return (
     <div className="predictor-shell">
       <section className="panel predictor-controls">
-        <div className="panel-header">
-          <div>
-            <h3>Matchup Inputs</h3>
-            <p className="page-subtitle">Set the matchup once, then use the output panel as your game preview.</p>
-          </div>
-        </div>
-
         <div className="predictor-grid">
           <label>
             Season
@@ -144,8 +131,10 @@ export function MatchupPredictor({ data }: { data: PredictorData }) {
         </div>
 
         <div className="button-row predictor-actions">
-          <button disabled={busy || !teamA || !teamB || teamA === teamB} onClick={predict}>Predict Game</button>
-        {status ? <span className="status-text">{status}</span> : null}
+          <button disabled={busy || !teamA || !teamB || teamA === teamB} onClick={predict}>
+            Predict Matchup
+          </button>
+          {status ? <span className="status-text">{status}</span> : null}
         </div>
       </section>
 
@@ -154,11 +143,7 @@ export function MatchupPredictor({ data }: { data: PredictorData }) {
           <PredictionResult result={result} />
         ) : (
           <section className="panel predictor-empty">
-            <div className="panel-header">
-              <h3>Projection Board</h3>
-              <span className="muted">waiting for matchup</span>
-            </div>
-            <p>Choose two teams and run the model to see the projected spread, score, win probability, and matchup edges.</p>
+            <p className="muted">Select two teams to generate a spread, win probability, and point-by-point breakdown.</p>
           </section>
         )}
       </div>
@@ -183,44 +168,73 @@ function PredictionResult({ result }: { result: PredictionResponse }) {
   const prediction = result.prediction!;
   const teamA = result.teamA || 'Team 1';
   const teamB = result.teamB || 'Team 2';
+  const homeTeam = result.homeTeam || teamA;
+  const awayTeam = result.awayTeam || teamB;
   const ratingA = result.ratings?.[teamA];
   const ratingB = result.ratings?.[teamB];
 
+  const wpHome = prediction.mlWinProbHome !== null
+    ? Math.max(0, Math.min(1, prediction.mlWinProbHome))
+    : (homeTeam === teamA ? prediction.teamAWinProbability : prediction.teamBWinProbability);
+  const homePct = Math.round(wpHome * 100);
+  const awayPct = 100 - homePct;
+
+  const waterfallBuckets = prediction.featureContributions
+    ? buildMatchupWaterfall(prediction.featureContributions, false)
+    : [];
+  const totalMargin = prediction.mlHomeMarginRaw ?? (homeTeam === teamA ? prediction.teamAMargin : -prediction.teamAMargin);
+
   return (
     <div className="predictor-results">
-      <p className="status-text predictor-note">
-        Projected with the live <strong>v2 Anti-Symmetric ElasticNet</strong> (Zero-On3 Ridge efficiency, HC/OC/DC VOT, and custom 9-position unit priors). Neutral-site projections satisfy exact symmetry.
-      </p>
       <section className="grid kpi-grid predictor-kpis">
         <Kpi
           label="Projected Spread"
           value={prediction.spread}
-          detail={prediction.mlSpread
-            ? `ML model (actual scheduled matchup) · Formula-only: ${prediction.formulaSpread}`
-            : `Formula projection · ${fmt(prediction.homeFieldPoints)} pt home field`}
+          detail={prediction.vegasSpread ? `Close: ${prediction.vegasSpread}` : `${fmt(prediction.homeFieldPoints)} pt HFA`}
         />
         <Kpi
           label="Projected Score"
-          value={`${teamA} ${prediction.teamAScore} - ${teamB} ${prediction.teamBScore}`}
-          detail={`${prediction.scoreProjection.explanation} | Total ${fmt(prediction.scoreProjection.projectedTotal)}`}
+          value={`${teamA} ${prediction.teamAScore} – ${teamB} ${prediction.teamBScore}`}
+          detail={`Total ${fmt(prediction.scoreProjection.projectedTotal)}`}
         />
         <Kpi
-          label={`${teamA} Win %`}
-          value={prediction.mlWinProbHome !== null
-            ? pct((result.homeTeam === teamB ? 1 - prediction.mlWinProbHome : prediction.mlWinProbHome) * 100)
-            : pct(prediction.teamAWinProbability * 100)}
-          detail={prediction.mlWinProbHome !== null
-            ? `ML model · Formula: ${pct(prediction.teamAWinProbability * 100)}`
-            : `${teamB}: ${pct(prediction.teamBWinProbability * 100)} | ${winProbabilityDetail(prediction.winCalibration)}`}
+          label={`${homeTeam} Win %`}
+          value={`${homePct}%`}
+          detail={`${awayTeam}: ${awayPct}%`}
         />
-        <Kpi label="Rating Gap" value={fmt(prediction.weightedRatingGap)} detail={`Margin: ${fmt(Math.abs(prediction.teamAMargin))} pts`} />
+        <Kpi
+          label="Open → Close"
+          value={prediction.openingHomeSpread != null ? `${homeTeam} ${signed(prediction.openingHomeSpread)}` : '—'}
+          detail={prediction.vegasSpread ? `Close: ${prediction.vegasSpread}` : 'No line on file'}
+        />
       </section>
+
+      <section className="panel winprob-meter-panel">
+        <div className="v2-prob-labels">
+          <strong>{awayTeam} {awayPct}%</strong>
+          <span className="muted">Win Probability</span>
+          <strong>{homePct}% {homeTeam}</strong>
+        </div>
+        <div className="v2-prob-bar winprob-tall">
+          <div className="v2-prob-away" style={{ width: `${awayPct}%` }} />
+          <div className="v2-prob-home" style={{ width: `${homePct}%` }} />
+        </div>
+      </section>
+
+      {waterfallBuckets.length ? (
+        <MatchupWaterfall
+          buckets={waterfallBuckets}
+          homeTeam={homeTeam}
+          awayTeam={awayTeam}
+          totalMargin={totalMargin}
+        />
+      ) : null}
 
       <section className="grid predictor-detail-grid">
         <div className="panel">
           <div className="panel-header">
             <h3>Matchup Edges</h3>
-            <span className="muted">positive favors home team</span>
+            <span className="muted">+ favors {homeTeam}</span>
           </div>
           <EdgeBar label="Pass Edge" value={prediction.passAdv} />
           <EdgeBar label="Rush Edge" value={prediction.rushAdv} />
@@ -235,20 +249,6 @@ function PredictionResult({ result }: { result: PredictionResponse }) {
           </div>
           <RatingCompare team={teamA} rating={ratingA} />
           <RatingCompare team={teamB} rating={ratingB} />
-          <dl className="score-context">
-            <div><dt>Scoring mode</dt><dd>{prediction.scoreProjection.mode === 'preseason' ? 'Preseason only' : 'Full season'}</dd></div>
-            <div><dt>Projected total</dt><dd>{fmt(prediction.scoreProjection.projectedTotal)}</dd></div>
-            <div><dt>Pace factor</dt><dd>{fmt(prediction.scoreProjection.paceFactor)}</dd></div>
-            <div><dt>Spread baseline</dt><dd>{pct(prediction.winCalibration.spreadProbability * 100)}</dd></div>
-            <div>
-              <dt>Historical calibration</dt>
-              <dd>{prediction.winCalibration.empiricalProbability === null
-                ? 'No sample'
-                : pct(prediction.winCalibration.empiricalProbability * 100)}</dd>
-            </div>
-            <div><dt>Similar spreads</dt><dd>{prediction.winCalibration.similarGames} games</dd></div>
-            <div><dt>Coach adjustment</dt><dd>{signedPctPoints(prediction.winCalibration.coachAdjustment)}</dd></div>
-          </dl>
         </div>
       </section>
     </div>
@@ -272,7 +272,7 @@ function EdgeBar({ label, value }: { label: string; value: number }) {
     <div className="edge-row">
       <div className="edge-meta">
         <span>{label}</span>
-        <strong>{fmt(value)}</strong>
+        <strong>{value >= 0 ? '+' : ''}{fmt(value)}</strong>
       </div>
       <div className="edge-track">
         <div className={positive ? 'edge-fill positive' : 'edge-fill negative'} style={{ width: `${width}%` }} />
@@ -291,7 +291,7 @@ function RatingCompare({ team, rating }: { team: string; rating?: DisplayRating 
         <span>Off {fmt(rating.offRating)}</span>
         <span>Def {fmt(rating.defRating)}</span>
       </div>
-      <small>Pass {fmt(rating.passOff)} / Rush {fmt(rating.rushOff)} offense</small>
+      <small>Pass {fmt(rating.passOff)} / Rush {fmt(rating.rushOff)}</small>
     </div>
   );
 }
@@ -301,19 +301,6 @@ function fmt(value: unknown) {
   return Number.isFinite(n) ? n.toFixed(2).replace(/\.00$/, '') : '-';
 }
 
-function pct(value: number) {
-  return `${fmt(value)}%`;
-}
-
-function winProbabilityDetail(
-  calibration: NonNullable<PredictionResponse['prediction']>['winCalibration']
-) {
-  const coach = signedPctPoints(calibration.coachAdjustment);
-  return `${calibration.similarGames} similar spreads, coach ${coach}`;
-}
-
-function signedPctPoints(value: number) {
-  const points = Number(value) * 100;
-  if (!Number.isFinite(points) || Math.abs(points) < 0.005) return '0.0 pts';
-  return `${points > 0 ? '+' : ''}${points.toFixed(1)} pts`;
+function signed(value: number) {
+  return value > 0 ? `+${value}` : `${value}`;
 }

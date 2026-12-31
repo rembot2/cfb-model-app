@@ -1,55 +1,40 @@
-import { CoachControls } from '@/components/CoachControls';
-import { fetchFormulaData, fetchTable } from '@/lib/db/queries';
+import { SeasonSelect } from '@/components/SeasonSelect';
+import { CoachesLeaderboard } from '@/components/CoachesLeaderboard';
+import { fetchCoachesSeason } from '@/lib/db/queries';
 
 export const dynamic = 'force-dynamic';
 
-export default async function CoachesPage() {
-  const [rows, formula] = await Promise.all([
-    fetchTable('coach_configs', 250),
-    fetchFormulaData()
-  ]);
-  rows.sort((a, b) => String(a.team || '').localeCompare(String(b.team || '')));
-  const nonNeutral = rows.filter(row =>
-    Number(row.offense_rating) !== 5 ||
-    Number(row.defense_rating) !== 5 ||
-    String(row.development_rating || 'Average') !== 'Average'
-  ).length;
-  const newHires = rows.filter(row => Number(row.hire_year) >= 2024).length;
+export default async function CoachesPage({ searchParams }: { searchParams?: { season?: string } }) {
+  const req = Number(searchParams?.season);
+  const { seasons, season, rows } = await fetchCoachesSeason(Number.isFinite(req) ? req : undefined);
+
+  const normalized = rows.map(r => ({
+    season: Number(r.season),
+    team: String(r.team ?? ''),
+    conference: String(r.conference ?? ''),
+    hc_name: String(r.hc_name ?? ''),
+    oc_names: Array.isArray(r.oc_names) ? (r.oc_names as string[]) : null,
+    dc_names: Array.isArray(r.dc_names) ? (r.dc_names as string[]) : null,
+    hc_off_vot: Number(r.hc_off_vot ?? 0),
+    hc_def_vot: Number(r.hc_def_vot ?? 0),
+    hc_net_vot: Number(r.hc_net_vot ?? 0),
+    oc_off_vot: Number(r.oc_off_vot ?? 0),
+    dc_def_vot: Number(r.dc_def_vot ?? 0),
+    games_used: Number(r.games_used ?? 0)
+  }));
 
   return (
     <>
-      <header className="page-hero">
+      <header className="page-hero compact-hero">
         <div>
-          <div className="eyebrow">Coach Inputs</div>
-          <h2>Human-adjustable coaching layer.</h2>
-          <p className="page-subtitle">
-            Set hire years, offense/defense ratings, and development traits. These inputs flow into ratings through the active formula.
-          </p>
+          <h2>Coaching Ratings</h2>
+          <p className="page-subtitle">Head coaches, offensive coordinators, and defensive coordinators ranked by VOT.</p>
+        </div>
+        <div className="page-hero-actions">
+          <SeasonSelect seasons={seasons} selected={season} />
         </div>
       </header>
-
-      <section className="page-summary-grid">
-        <SummaryTile label="Teams" value={String(rows.length)} detail="Coach rows loaded" />
-        <SummaryTile label="Non-Neutral" value={String(nonNeutral)} detail="Rows affecting ratings" />
-        <SummaryTile label="Recent Hires" value={String(newHires)} detail="2024 or later" />
-        <SummaryTile label="Boost Formula" value={`${fmt(formula.activeConfig?.coach_offense_boost)}/${fmt(formula.activeConfig?.coach_defense_boost)}`} detail="Offense / defense" />
-      </section>
-      <CoachControls initialRows={rows} activeConfig={formula.activeConfig} />
+      <CoachesLeaderboard rows={normalized} season={season} />
     </>
   );
-}
-
-function SummaryTile({ label, value, detail }: { label: string; value: string; detail: string }) {
-  return (
-    <article className="summary-tile">
-      <span>{label}</span>
-      <strong>{value}</strong>
-      <small>{detail}</small>
-    </article>
-  );
-}
-
-function fmt(value: unknown) {
-  const n = Number(value);
-  return Number.isFinite(n) ? n.toFixed(2).replace(/\.00$/, '') : '-';
 }

@@ -3241,3 +3241,38 @@ tbody tr.summary-total-row:nth-child(even) {
   padding: 3px 7px;
   font-size: 11px;
 }
+
+/* Phase 7 v4 player tags */
+.subpos-tag {
+  font-style: normal;
+  font-size: 9px;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  color: var(--blue);
+  border: 1px solid rgba(115, 167, 255, 0.4);
+  background: rgba(115, 167, 255, 0.1);
+  border-radius: 4px;
+  padding: 1px 4px;
+  margin-left: 4px;
+  vertical-align: middle;
+}
+
+.ltd-gp-tag {
+  font-style: normal;
+  font-size: 9px;
+  font-weight: 800;
+  letter-spacing: 0.03em;
+  color: var(--gold-2);
+  border: 1px solid rgba(216, 168, 78, 0.45);
+  background: rgba(216, 168, 78, 0.12);
+  border-radius: 4px;
+  padding: 1px 4px;
+  margin-left: 4px;
+  vertical-align: middle;
+}
+
+.depth-metric-chip {
+  color: var(--silver);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+}

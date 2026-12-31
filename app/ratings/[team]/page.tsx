@@ -56,13 +56,18 @@ export default async function TeamRatingPage({ params, searchParams }: TeamRatin
   const depthPlayers: DepthPlayer[] = roster.map(p => ({
     player_name: String(p.player_name ?? ''),
     position: String(p.position ?? ''),
+    sub_position: p.sub_position ? String(p.sub_position) : null,
     rating: Number(p.rating ?? 75),
+    preseason_rating: p.preseason_rating != null ? Number(p.preseason_rating) : null,
     class_year: p.class_year != null ? Number(p.class_year) : null,
     weighted_vol: p.weighted_vol != null ? Number(p.weighted_vol) : null,
     is_transfer: Boolean(p.is_transfer),
     prev_team: p.prev_team ? String(p.prev_team) : null,
     depth_rank: Number(p.depth_rank ?? 99),
-    is_starter: Boolean(p.is_starter)
+    is_starter: Boolean(p.is_starter),
+    est_snaps_pg: p.est_snaps_pg != null ? Number(p.est_snaps_pg) : null,
+    games_played: p.games_played != null ? Number(p.games_played) : null,
+    injury_limited: Boolean(p.injury_limited)
   }));
 
   return (

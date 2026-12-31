@@ -6,13 +6,18 @@ import { ENGINE_DEPTH_WEIGHTS, STARTER_SLOTS, type EnginePositionGroup } from '@
 export type DepthPlayer = {
   player_name: string;
   position: string;
+  sub_position?: string | null;
   rating: number;
+  preseason_rating?: number | null;
   class_year: number | null;
   weighted_vol: number | null;
   is_transfer: boolean;
   prev_team: string | null;
   depth_rank: number;
   is_starter: boolean;
+  est_snaps_pg?: number | null;
+  games_played?: number | null;
+  injury_limited?: boolean;
 };
 
 export type SandboxCandidate = {
@@ -259,9 +264,16 @@ export function TeamDepthChartSandbox({
                             <span className="depth-player-name">
                               {isStarter ? <i className="starter-dot" title="Projected Starter" /> : null}
                               {p.player_name}
+                              {p.sub_position ? <em className="subpos-tag">{p.sub_position}</em> : null}
+                              {p.injury_limited ? <em className="ltd-gp-tag" title="Limited games played">Ltd GP</em> : null}
                             </span>
                             <span className="depth-player-sub">
                               {classLabel(p.class_year)}
+                              {p.games_played != null && p.games_played > 0 ? (
+                                <span className="depth-metric-chip">
+                                  {p.games_played}G{p.est_snaps_pg != null && p.est_snaps_pg > 0 ? ` · ${p.est_snaps_pg.toFixed(1)}/G` : ''}
+                                </span>
+                              ) : null}
                               {p.is_transfer ? (
                                 <em className="v2-tr-tag">
                                   TR{p.prev_team ? ` · ${p.prev_team}` : ''}

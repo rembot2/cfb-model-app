@@ -8,14 +8,19 @@ type PlayerRow = {
   team: string;
   player_name: string;
   position: string;
+  sub_position?: string | null;
   class_year: number | null;
   rating: number;
+  preseason_rating?: number | null;
   weighted_vol: number | null;
   is_transfer: boolean;
   prev_team: string | null;
   depth_rank: number;
   is_starter: boolean;
   conference: string | null;
+  est_snaps_pg?: number | null;
+  games_played?: number | null;
+  injury_limited?: boolean;
 };
 
 const POSITIONS = ['ALL', 'QB', 'RB', 'WR', 'TE', 'OL', 'DL', 'LB', 'CB', 'S'] as const;
@@ -131,7 +136,9 @@ export function PlayersLeaderboard({ rows, season }: { rows: PlayerRow[]; season
               <th className="hide-sm">Conf</th>
               <th>Cls</th>
               <th className="num sortable" onClick={() => toggleSort('depth_rank')}>Depth</th>
-              <th className="hide-sm">Transfer</th>
+              <th className="num hide-sm">GP</th>
+              <th className="num hide-sm">Sn/G</th>
+              <th className="num hide-sm">Pre</th>
               <th className="num sortable" onClick={() => toggleSort('rating')}>Rating</th>
             </tr>
           </thead>
@@ -141,8 +148,13 @@ export function PlayersLeaderboard({ rows, season }: { rows: PlayerRow[]; season
                 <td className="num">{i + 1}</td>
                 <td>
                   <strong>{r.player_name}</strong>
+                  {r.injury_limited ? <em className="ltd-gp-tag" title="Limited games played">Ltd GP</em> : null}
+                  {r.is_transfer ? <em className="v2-tr-tag" title={r.prev_team ? `From ${r.prev_team}` : 'Transfer'}>TR</em> : null}
                 </td>
-                <td><span className="pos-chip">{r.position}</span></td>
+                <td>
+                  <span className="pos-chip">{r.position}</span>
+                  {r.sub_position ? <em className="subpos-tag">{r.sub_position}</em> : null}
+                </td>
                 <td>
                   <Link className="team-link" href={`/ratings/${encodeURIComponent(r.team)}?season=${season}`}>
                     {r.team}
@@ -151,11 +163,9 @@ export function PlayersLeaderboard({ rows, season }: { rows: PlayerRow[]; season
                 <td className="hide-sm muted">{r.conference || '—'}</td>
                 <td>{classLabel(r.class_year)}</td>
                 <td className="num">#{r.depth_rank}{r.is_starter ? '*' : ''}</td>
-                <td className="hide-sm">
-                  {r.is_transfer ? (
-                    <span className="v2-tr-tag">TR{r.prev_team ? ` · ${r.prev_team}` : ''}</span>
-                  ) : '—'}
-                </td>
+                <td className="num hide-sm muted">{r.games_played != null && r.games_played > 0 ? r.games_played : '—'}</td>
+                <td className="num hide-sm muted">{r.est_snaps_pg != null && r.est_snaps_pg > 0 ? r.est_snaps_pg.toFixed(1) : '—'}</td>
+                <td className="num hide-sm muted">{r.preseason_rating != null ? r.preseason_rating.toFixed(1) : '—'}</td>
                 <td className="num"><strong>{Number(r.rating).toFixed(1)}</strong></td>
               </tr>
             ))}

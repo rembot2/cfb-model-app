@@ -1540,3 +1540,12 @@ export function buildPlayerEngineRatings(inputs: PlayerEngineInputs): PlayerEngi
     }
   };
 }
+
+export {
+  computePlayerRatingsThroughWeek,
+  type V4PlayerDepthRecord,
+  type V4PlayerEngineInputs,
+  type V4PlayerEngineResult,
+  type V4RosterPlayer,
+  type V4WeeklyPlayerGame
+} from './player-engine-v4';

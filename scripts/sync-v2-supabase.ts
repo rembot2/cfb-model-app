@@ -22,10 +22,11 @@ import {
   type TeamSeasonPerformance
 } from '../lib/model/coach-vot';
 import {
-  buildPlayerEngineRatings,
+  computePlayerRatingsThroughWeek,
   type PlayerEngineSeasonContext,
-  type PlayerEngineResult,
-  type PlayerDepthRecord
+  type V4PlayerEngineResult,
+  type V4RosterPlayer,
+  type V4WeeklyPlayerGame
 } from '../lib/model/player-engine';
 import {
   calculateMatchupAdvantages,
@@ -42,6 +43,18 @@ const CFBD_DIR = path.join(REPO, '.cache', 'cfbd');
 const P3_DIR = path.join(CFBD_DIR, 'phase3');
 const P6_DIR = path.join(CFBD_DIR, 'phase6');
 const WIKI_PATH = path.join(REPO, '.cache', 'wiki', 'coordinators_2019_2026.json');
+const V4_WEEKLY_DIR = path.join(CFBD_DIR, 'v4_weekly');
+
+function loadWeeklySeason(season: number): V4WeeklyPlayerGame[] {
+  const out: V4WeeklyPlayerGame[] = [];
+  if (!fs.existsSync(V4_WEEKLY_DIR)) return out;
+  for (const f of fs.readdirSync(V4_WEEKLY_DIR)) {
+    if (!f.startsWith(`${season}_`) || !f.endsWith('.json')) continue;
+    const d = readJson(path.join(V4_WEEKLY_DIR, f));
+    if (Array.isArray(d.players)) out.push(...d.players);
+  }
+  return out;
+}
 
 const BEST_LAMBDA = 2.0;
 const W_HC_OFF = 0.3;
@@ -358,6 +371,7 @@ function median(vals: number[]): number | null {
 }
 
 async function main() {
+  const dryRun = process.argv.includes('--dry-run');
   fs.mkdirSync(P6_DIR, { recursive: true });
   const env = loadEnvLocal();
   const sb = getServiceClient(env);
@@ -538,21 +552,18 @@ async function main() {
     }
   }
 
-  console.log('4/6 Computing full 9-position player_ratings (2022–2026, incl. OL) and team_unit_priors...');
+  console.log('4/6 Computing v4 weekly point-in-time player_ratings (2022–2026, all 9 pos, DB→CB/S, DL→EDGE/IDL)...');
   const allRecruits = [2017, 2018, 2019, 2020, 2021, 2022, 2023, 2024, 2025, 2026].flatMap((y) => readP3(`recruiting-${y}.json`));
-  const allPpa = [2021, 2022, 2023, 2024, 2025].flatMap((y) => readP3(`player-ppa-${y}.json`));
-  const allUsage = [2021, 2022, 2023, 2024, 2025].flatMap((y) => readP3(`player-usage-${y}.json`));
-  const allPass = [2021, 2022, 2023, 2024, 2025].flatMap((y) => readP3(`player-passing-${y}.json`));
-  const allRush = [2021, 2022, 2023, 2024, 2025].flatMap((y) => readP3(`player-rushing-${y}.json`));
-  const allRec = [2021, 2022, 2023, 2024, 2025].flatMap((y) => readP3(`player-receiving-${y}.json`));
-  const allDef = [2021, 2022, 2023, 2024, 2025].flatMap((y) => readP3(`player-def-full-${y}.json`));
   const allTeamStats = [2021, 2022, 2023, 2024, 2025].flatMap((y) => readP3(`team-season-stats-${y}.json`));
-  const rostersBySeason: Record<number, any[]> = {};
+  const rostersBySeason: Record<number, V4RosterPlayer[]> = {};
   for (const y of [2021, 2022, 2023, 2024, 2025, 2026]) rostersBySeason[y] = readP3(`roster-${y}.json`);
   const confBySeason: Record<number, any[]> = {};
   for (const y of [2021, 2022, 2023, 2024, 2025, 2026]) confBySeason[y] = readP3(`teams-conf-${y}.json`);
+  const weeklyBySeason: Record<number, V4WeeklyPlayerGame[]> = {};
+  for (const y of [2021, 2022, 2023, 2024, 2025, 2026]) weeklyBySeason[y] = loadWeeklySeason(y);
 
-  const engBySeason = new Map<number, PlayerEngineResult>();
+  const engPreBySeason = new Map<number, V4PlayerEngineResult>();
+  const engCurBySeason = new Map<number, V4PlayerEngineResult>();
   const offRetBySeason = new Map<number, Record<string, number>>();
   const defRetBySeason = new Map<number, Record<string, number>>();
   const unitPriorRows: Record<string, any>[] = [];
@@ -562,17 +573,29 @@ async function main() {
 
   for (const s of [2022, 2023, 2024, 2025, 2026]) {
     const retRows = readP3(`returning-${s}.json`);
-    const eng = buildPlayerEngineRatings({
-      targetSeason: s, roster: rostersBySeason[s], priorRosters: rostersBySeason, recruits: allRecruits,
-      priorPpa: allPpa, priorUsage: allUsage, priorPassing: allPass, priorRushing: allRush,
-      priorReceiving: allRec, priorDefStats: allDef, teamSeasonStats: allTeamStats, teamConferences: confBySeason,
-      seasonContexts, returningProd: retRows
+    const engPre = computePlayerRatingsThroughWeek({
+      season: s, throughWeek: 0, roster: rostersBySeason[s], priorRosters: rostersBySeason,
+      recruits: allRecruits, weeklyBySeason, teamSeasonStats: allTeamStats,
+      teamConferences: confBySeason, seasonContexts, returningProd: retRows, fbsTeams: fbsSet
     });
-    engBySeason.set(s, eng);
+    engPreBySeason.set(s, engPre);
 
-    for (const team of Object.keys(eng.ratingsByTeam).sort()) {
-      const p = eng.ratingsByTeam[team];
-      const u = eng.unitRatingsByTeam[team];
+    const preMap = new Map<string, number>();
+    for (const pl of engPre.depthChartPlayers) {
+      preMap.set(`${pl.team}|${pl.position}|${normName(pl.playerName)}`, pl.rating);
+    }
+
+    const engCur = computePlayerRatingsThroughWeek({
+      season: s, throughWeek: 99, roster: rostersBySeason[s], priorRosters: rostersBySeason,
+      recruits: allRecruits, weeklyBySeason, teamSeasonStats: allTeamStats,
+      teamConferences: confBySeason, seasonContexts, returningProd: retRows,
+      preseasonLookup: preMap, fbsTeams: fbsSet
+    });
+    engCurBySeason.set(s, engCur);
+
+    for (const team of Object.keys(engCur.ratingsByTeam).sort()) {
+      const p = engCur.ratingsByTeam[team];
+      const u = engCur.unitRatingsByTeam[team];
       const compU = round2(((u.rushOff + u.passOff) / 2 + (u.rushDef + u.passDef) / 2) / 2);
       unitPriorRows.push({
         season: s, team, qb: p.QB, rb: p.RB, wr: p.WR, te: p.TE, ol: p.OL,
@@ -583,7 +606,7 @@ async function main() {
     }
 
     const sLookup = new Map<string, number>();
-    const seasonPlayers = eng.depthChartPlayers.filter((pl: PlayerDepthRecord) => fbsSet.has(pl.team));
+    const seasonPlayers = engCur.depthChartPlayers.filter((pl) => fbsSet.has(pl.team));
     for (const pl of seasonPlayers) {
       allPlayerRows.push({
         season: pl.season,
@@ -591,8 +614,10 @@ async function main() {
         player_name: pl.playerName,
         cfbd_id: pl.cfbdId,
         position: pl.position,
+        sub_position: pl.subPosition,
         class_year: pl.classYear,
         rating: pl.rating,
+        preseason_rating: pl.preseasonRating,
         weighted_vol: pl.weightedVol,
         prior_z: pl.priorZ,
         prod_z: pl.prodZ,
@@ -601,6 +626,10 @@ async function main() {
         depth_rank: pl.depthRank,
         is_starter: pl.isStarter,
         conference: pl.conference || confByTeam.get(pl.team) || null,
+        est_snaps_pg: pl.estSnapsPg,
+        games_played: pl.gamesPlayed,
+        injury_limited: pl.injuryLimited,
+        updated_through_week: pl.updatedThroughWeek,
         updated_at: nowIso
       });
       const nameKey = normName(pl.playerName);
@@ -609,7 +638,8 @@ async function main() {
       if (!playerRatingLookupGlobal.has(nameKey) || s === 2026) playerRatingLookupGlobal.set(nameKey, pl.rating);
     }
     playerRatingLookupBySeason.set(s, sLookup);
-    console.log(`  season ${s}: ${Object.keys(eng.ratingsByTeam).length} teams, ${seasonPlayers.length} depth-chart players`);
+    const sTeams = new Set(seasonPlayers.filter(p => p.position === 'S').map(p => p.team));
+    console.log(`  season ${s}: ${Object.keys(engCur.ratingsByTeam).length} teams, ${seasonPlayers.length} depth-chart players (S teams=${sTeams.size})`);
 
     const offMap: Record<string, number> = {};
     for (const rp of retRows) if (rp.team && rp.percent_ppa != null) offMap[rp.team] = clamp(Number(rp.percent_ppa), 0, 1);
@@ -679,7 +709,8 @@ async function main() {
 
   for (const season of [2022, 2023, 2024, 2025, 2026]) {
     const sStats = sbStats.filter((r) => r.season <= season);
-    const eng = engBySeason.get(season)!;
+    const retRows = readP3(`returning-${season}.json`);
+    const engCur = engCurBySeason.get(season)!;
     const votMap = votBySeason.get(season)!;
     const offRetMap = offRetBySeason.get(season)!;
     const defRetMap = defRetBySeason.get(season)!;
@@ -691,10 +722,22 @@ async function main() {
 
     const weeks = [...new Set(sStats.filter((r) => r.season === season).map((r) => r.week))].filter(Number.isFinite).sort((a, b) => a - b);
     const rMaps = new Map<number, Map<string, Rating>>();
+    const engByWk = new Map<number, V4PlayerEngineResult>();
     let prevWeekRatings: Map<string, Rating> | null = null;
     let finalRatings: Rating[] = [];
 
     for (const wk of weeks) {
+      // STRICT POINT-IN-TIME: player/unit ratings updated strictly through wk - 1!
+      const throughWk = Math.max(0, wk - 1);
+      const engWk = throughWk === 0
+        ? engPreBySeason.get(season)!
+        : computePlayerRatingsThroughWeek({
+            season, throughWeek: throughWk, roster: rostersBySeason[season], priorRosters: rostersBySeason,
+            recruits: allRecruits, weeklyBySeason, teamSeasonStats: allTeamStats,
+            teamConferences: confBySeason, seasonContexts, returningProd: retRows, fbsTeams: fbsSet
+          });
+      engByWk.set(wk, engWk);
+
       const avail = sStats.filter((r) => r.season < season || (r.season === season && r.week < wk));
       const ratings = calculateTeamRatings(avail, {}, {
         season, recencyWeight: Number(cfg.rating_recency_weight), iterations: 20,
@@ -703,7 +746,7 @@ async function main() {
         ratingEvaluationWeek: wk, coachInfluence: { offenseBoost: 0, defenseBoost: 0, developmentBoost: 0 },
         coaches: [], useRidge: true, ridgeLambda: BEST_LAMBDA,
         coachVot: votMap, coachVotScale: { offScale: VOT_K, defScale: VOT_K, netScale: VOT_K },
-        positionRatingsOverride: eng.ratingsByTeam, unitTalentOverride: eng.unitRatingsByTeam
+        positionRatingsOverride: engWk.ratingsByTeam, unitTalentOverride: engWk.unitRatingsByTeam
       });
       if (ratings.length) {
         const mp = new Map(ratings.map((rt) => [rt.team, rt]));
@@ -722,18 +765,18 @@ async function main() {
       coachInfluence: { offenseBoost: 0, defenseBoost: 0, developmentBoost: 0 },
       coaches: [], useRidge: true, ridgeLambda: BEST_LAMBDA,
       coachVot: votMap, coachVotScale: { offScale: VOT_K, defScale: VOT_K, netScale: VOT_K },
-      positionRatingsOverride: eng.ratingsByTeam, unitTalentOverride: eng.unitRatingsByTeam
+      positionRatingsOverride: engCur.ratingsByTeam, unitTalentOverride: engCur.unitRatingsByTeam
     }).filter((r) => fbsSet.has(r.team)).sort((a, b) => b.composite - a.composite);
     const prevEndMap = prevWeekRatings ?? new Map(finalRatings.map((r) => [r.team, r]));
     for (const r of endRatings) {
-      const p = eng.ratingsByTeam[r.team];
+      const p = engCur.ratingsByTeam[r.team];
       const pr = prevEndMap.get(r.team);
       ratingRows.push({
         season, team: r.team, off_rating: round2(r.offRating), def_rating: round2(r.defRating), composite: round2(r.composite), games: r.games,
         rush_off_rating: round2(r.rushOff), pass_off_rating: round2(r.passOff), rush_def_rating: round2(r.rushDef), pass_def_rating: round2(r.passDef),
         qb_rating: p?.QB ?? 75, rb_rating: p?.RB ?? 75, wr_rating: p?.WR ?? 75, te_rating: p?.TE ?? 75, ol_rating: p?.OL ?? 75,
         dl_rating: p?.DL ?? 75, lb_rating: p?.LB ?? 75, cb_rating: p?.CB ?? 75, s_rating: p?.S ?? 75, k_rating: 75, p_rating: 75,
-        source_sheet: 'v2-zero-on3', source: 'v2-zero-on3',
+        source_sheet: 'v4-weekly-zero-on3', source: 'v4-weekly-zero-on3',
         off_rating_delta: pr ? round2(r.offRating - pr.offRating) : 0,
         def_rating_delta: pr ? round2(r.defRating - pr.defRating) : 0,
         composite_delta: pr ? round2(r.composite - pr.composite) : 0,
@@ -750,6 +793,7 @@ async function main() {
     for (const wk of weeks) {
       const wkGames = seasonGamesAll.filter((g: any) => g.mw === wk);
       const rm = rMaps.get(wk);
+      const eng = engByWk.get(wk) ?? engPreBySeason.get(season)!;
       for (const g of wkGames) {
         const ht = String(g.home_team), at = String(g.away_team);
         if (!fbsSet.has(ht) || !fbsSet.has(at)) continue;
@@ -911,10 +955,16 @@ async function main() {
     console.log(`${lbl.padEnd(28)} | n=${String(list.length).padStart(4)} pick=${(c / (c + w) * 100).toFixed(2)}% mae=${mae.toFixed(2)} ats=${vW}-${vL}-${vP} (${(vW / Math.max(1, vW + vL) * 100).toFixed(2)}%)`);
     return mae;
   };
-  console.log('\n=== PARITY CHECK (Phase 6 Live Supabase Sync) ===');
-  reportSlice('2022–2025 In-Sample', backtestEvalRecords.filter((r) => r.season <= 2025));
-  reportSlice('2026 OOS Full', backtestEvalRecords.filter((r) => r.season === 2026));
+  console.log('\n=== GATE 2 PARITY CHECK (Phase 7 Weekly-Updated v4 Player Engine) ===');
+  reportSlice('2022–2025 Weekly v4', backtestEvalRecords.filter((r) => r.season <= 2025));
+  reportSlice('2026 OOS Weekly v4', backtestEvalRecords.filter((r) => r.season === 2026));
   reportSlice('2026 OOS Wks 1–4', backtestEvalRecords.filter((r) => r.season === 2026 && r.week <= 4));
+  console.log('Locked Phase 6 ref: 2022–2025 MAE=12.72 (LOSO 12.85) | 2026 Full MAE=12.28 | 2026 W1–4 MAE=11.75');
+
+  if (dryRun) {
+    console.log('\n--dry-run enabled: skipping Supabase uploads.');
+    return;
+  }
 
   console.log('\n6/6 Uploading all tables to Supabase via SUPABASE_SERVICE_ROLE_KEY...');
   const counts: Record<string, number> = {};

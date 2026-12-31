@@ -398,7 +398,7 @@ export async function fetchRosterForTeam(season: number, team: string) {
   const supabase = getPublicSupabase();
   const v2 = await supabase
     .from('player_ratings')
-    .select('player_name,position,rating,class_year,weighted_vol,is_transfer,prev_team,depth_rank,is_starter,conference')
+    .select('player_name,position,sub_position,rating,preseason_rating,class_year,weighted_vol,is_transfer,prev_team,depth_rank,is_starter,conference,est_snaps_pg,games_played,injury_limited,updated_through_week')
     .eq('season', season)
     .eq('team', team)
     .order('depth_rank', { ascending: true })
@@ -406,7 +406,7 @@ export async function fetchRosterForTeam(season: number, team: string) {
     .limit(200);
 
   if (!v2.error && v2.data && v2.data.length) {
-    return v2.data.map(r => ({ ...r, source: 'v2-custom' }));
+    return v2.data.map(r => ({ ...r, source: 'v4-weekly' }));
   }
   return [];
 }
@@ -421,7 +421,7 @@ export async function fetchPlayersSeason(requestedSeason?: number) {
   for (let from = 0; from < 10000; from += pageSize) {
     const { data, error } = await supabase
       .from('player_ratings')
-      .select('season,team,player_name,position,class_year,rating,weighted_vol,is_transfer,prev_team,depth_rank,is_starter,conference')
+      .select('season,team,player_name,position,sub_position,class_year,rating,preseason_rating,weighted_vol,is_transfer,prev_team,depth_rank,is_starter,conference,est_snaps_pg,games_played,injury_limited')
       .eq('season', season)
       .order('rating', { ascending: false })
       .order('id', { ascending: true })

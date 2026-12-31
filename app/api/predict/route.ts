@@ -56,7 +56,7 @@ export async function POST(request: NextRequest) {
         .limit(1000),
       supabase
         .from('predictions')
-        .select('ml_home_margin,ml_win_prob_home')
+        .select('ml_home_margin,ml_win_prob_home,opening_home_spread,vegas_spread')
         .eq('season', season)
         .eq('home_team', site === 'teamB' ? teamB : teamA)
         .eq('away_team', site === 'teamB' ? teamA : teamB)
@@ -213,11 +213,12 @@ export async function POST(request: NextRequest) {
         formulaTeamAMargin,
         formulaSpread: prediction.modelSpread,
         mlHomeMargin,
+        mlHomeMarginRaw: liveMl.mlHomeMarginRaw,
         mlTeamAMargin,
         mlWinProbHome,
-        // Lets the UI say "this is Vegas/ML-trained data for the real
-        // scheduled matchup" vs "hypothetical, formula-only projection" —
-        // so a jump between site toggles is explained instead of silent.
+        featureContributions: liveMl.featureContributions,
+        openingHomeSpread: mlResult.data?.opening_home_spread ?? null,
+        vegasSpread: mlResult.data?.vegas_spread ?? null,
         isRealMatchupMl,
         homeFieldPoints: site === 'neutral' ? 0 : calibration.homeField,
         mlSpread: mlTeamAMargin !== null

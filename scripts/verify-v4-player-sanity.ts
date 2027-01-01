@@ -1,12 +1,5 @@
 /**
- * Gate 1 — Phase 7 v4 Player Engine Sanity Benchmark.
- *
- * Loads cached `.cache/cfbd/v4_weekly/` files + rosters/recruits/context and verifies:
- *   1. Top 15 `current_rating` players for 2025 & 2026 at QB, RB, WR, DL (EDGE/IDL), LB, CB, S.
- *   2. Explicit spot checks on Jeremiah Smith (2025/2026), Kevin Concepcion (2025),
- *      Colin Simmons (2025/2026), Julian Sayin (2025/2026), Jonas Williams (0-snap FR cap 76–80),
- *      plus injured limited-GP stars.
- *   3. All 138 teams populated at S (Safety) in 2026!
+ * Gate 1 — Phase 8 v4.1 QB Sanity & Bad-Team Anti-Inflation Audit.
  */
 
 import fs from 'node:fs';
@@ -14,9 +7,9 @@ import path from 'node:path';
 import {
   computePlayerRatingsThroughWeek,
   type V4WeeklyPlayerGame,
-  type V4RosterPlayer
+  type V4RosterPlayer,
+  type PlayerEngineSeasonContext
 } from '../lib/model/player-engine';
-import type { PlayerEngineSeasonContext } from '../lib/model/player-engine';
 
 const REPO = process.cwd();
 const P3_DIR = path.join(REPO, '.cache', 'cfbd', 'phase3');
@@ -45,6 +38,25 @@ function emptyCtx(season: number): PlayerEngineSeasonContext {
   };
 }
 
+// Locked Phase 7 (v4) 2026 baseline captured before v4.1 edits
+const BEFORE_V4_2026: Record<string, { rank: number; rtg: number; pre: string; ltd: boolean }> = {
+  'Michael Van Buren': { rank: 41, rtg: 84.2, pre: '—', ltd: false },
+  'Austin Novosad': { rank: 11, rtg: 87.4, pre: '63.8', ltd: false },
+  'Drew Mestemaker': { rank: 50, rtg: 83.3, pre: '80.4', ltd: false },
+  'LaNorris Sellers': { rank: 81, rtg: 81.7, pre: '82.1', ltd: false },
+  'Anthony Colandrea': { rank: 137, rtg: 79.6, pre: '78.9', ltd: false },
+  'Rocco Becht': { rank: 126, rtg: 80.0, pre: '78.9', ltd: false },
+  'Jaron-Keawe Sagapolutele': { rank: 93, rtg: 81.3, pre: '—', ltd: false },
+  'Jared Curtis': { rank: 117, rtg: 80.3, pre: '63.3', ltd: false },
+  'Julian Sayin': { rank: 1, rtg: 94.6, pre: '94.3', ltd: true },
+  'CJ Carr': { rank: 2, rtg: 92.0, pre: '91.6', ltd: false },
+  'Jonas Williams': { rank: 92, rtg: 81.4, pre: '78.5', ltd: false }
+};
+
+function normK(s: string) {
+  return s.toLowerCase().replace(/[^a-z0-9\s]/g, '').replace(/\s+/g, ' ').trim();
+}
+
 function main() {
   const allRecruits = [2017, 2018, 2019, 2020, 2021, 2022, 2023, 2024, 2025, 2026]
     .filter(y => fs.existsSync(path.join(P3_DIR, `recruiting-${y}.json`)))
@@ -67,10 +79,6 @@ function main() {
   }
 
   for (const s of [2025, 2026]) {
-    if (!weekly[s]?.length) {
-      console.log(`Skipping ${s} — weekly cache empty.`);
-      continue;
-    }
     const fbsTeams = new Set<string>((confs[s] || []).map((c: any) => String(c.school)));
     const pre = computePlayerRatingsThroughWeek({
       season: s, throughWeek: 0, roster: rosters[s], priorRosters: rosters,
@@ -79,7 +87,7 @@ function main() {
     });
     const preMap = new Map<string, number>();
     for (const pl of pre.depthChartPlayers) {
-      preMap.set(`${pl.team}|${pl.position}|${pl.playerName.toLowerCase().replace(/[^a-z0-9\s]/g, '').replace(/\s+/g, ' ').trim()}`, pl.rating);
+      preMap.set(`${pl.team}|${pl.position}|${normK(pl.playerName)}`, pl.rating);
     }
     const cur = computePlayerRatingsThroughWeek({
       season: s, throughWeek: 99, roster: rosters[s], priorRosters: rosters,
@@ -87,37 +95,54 @@ function main() {
       seasonContexts: seasonCtx, preseasonLookup: preMap, fbsTeams
     });
 
-    console.log(`\n==================== ${s} v4 CURRENT RATINGS (n=${cur.depthChartPlayers.length}) ====================`);
-    const sTeams = new Set(cur.depthChartPlayers.filter(p => p.position === 'S').map(p => p.team));
-    console.log(`Teams with Safety (S) depth chart: ${sTeams.size} / ${fbsTeams.size}`);
+    const qbs = cur.depthChartPlayers.filter(p => p.position === 'QB').sort((a, b) => b.rating - a.rating);
+    console.log(`\n==================== ${s} v4.1 TOP 25 QBs ====================`);
+    qbs.slice(0, 25).forEach((p, i) => {
+      console.log(
+        `  ${String(i + 1).padStart(2)}. ${p.playerName.padEnd(25)} ${p.team.padEnd(18)} ` +
+        `rtg=${p.rating.toFixed(1)} pre=${p.preseasonRating?.toFixed(1) ?? '—'} ` +
+        `GP=${String(p.gamesPlayed).padStart(2)} att=${String(p.curPassAtt ?? 0).padStart(3)} ` +
+        `cast=${(p.supportingCastZ ?? 0).toFixed(2)} gate=${(p.qbQualityGate ?? 0).toFixed(2)} adj=${(p.supportAdjZ ?? 0).toFixed(2)}` +
+        `${p.injuryLimited ? ' LTD_GP' : ''}`
+      );
+    });
 
-    for (const pos of ['QB', 'RB', 'WR', 'DL', 'LB', 'CB', 'S'] as const) {
-      const top = cur.depthChartPlayers
-        .filter(p => p.position === pos)
-        .sort((a, b) => b.rating - a.rating)
-        .slice(0, 10);
-      console.log(`\nTop 10 ${pos} (${s}):`);
-      top.forEach((p, i) => {
-        const sub = p.subPosition ? ` [${p.subPosition}]` : '';
-        const inj = p.injuryLimited ? ' LTD_GP' : '';
-        console.log(`  ${String(i + 1).padStart(2)}. ${p.playerName.padEnd(24)} ${p.team.padEnd(18)}${sub} rtg=${p.rating.toFixed(1)} pre=${p.preseasonRating?.toFixed(1) ?? '—'} GP=${p.gamesPlayed} sn/G=${p.estSnapsPg.toFixed(1)}${inj}`);
-      });
-    }
-
-    console.log(`\nSpot Checks (${s}):`);
-    for (const q of ['Jeremiah Smith', 'Concepcion', 'Colin Simmons', 'Julian Sayin', 'Jonas Williams']) {
-      const hits = cur.depthChartPlayers.filter(p => p.playerName.toLowerCase().includes(q.toLowerCase()));
-      for (const h of hits) {
-        const rank = cur.depthChartPlayers.filter(p => p.position === h.position && p.rating > h.rating).length + 1;
-        console.log(`  ${h.playerName} (${h.team}, ${h.position}${h.subPosition ? '/' + h.subPosition : ''}) -> #${rank} rtg=${h.rating.toFixed(1)} pre=${h.preseasonRating?.toFixed(1) ?? '—'} depth=#${h.depthRank} GP=${h.gamesPlayed} sn/G=${h.estSnapsPg.toFixed(1)} vol=${h.weightedVol}${h.injuryLimited ? ' LTD_GP' : ''}`);
+    if (s === 2026) {
+      console.log(`\n==================== 2026 BEFORE (v4) vs AFTER (v4.1) TARGET QBs ====================`);
+      console.log(`Player                     | Team              | v4 Rk  v4 Rtg | v4.1 Rk v4.1 Rtg | Pre  | GP  Att | Cast  Gate  Adj   | LTD`);
+      for (const target of Object.keys(BEFORE_V4_2026)) {
+        const b = BEFORE_V4_2026[target];
+        const idx = qbs.findIndex(q => q.playerName.toLowerCase().includes(target.toLowerCase()));
+        if (idx < 0) { console.log(`${target}: MISSING`); continue; }
+        const q = qbs[idx];
+        console.log(
+          `${q.playerName.padEnd(26)} | ${q.team.padEnd(17)} | ` +
+          `#${String(b.rank).padStart(3)}   ${b.rtg.toFixed(1).padStart(4)}   | ` +
+          `#${String(idx + 1).padStart(3)}    ${q.rating.toFixed(1).padStart(4)}    | ` +
+          `${(q.preseasonRating?.toFixed(1) ?? '—').padStart(4)} | ` +
+          `${String(q.gamesPlayed).padStart(2)}  ${String(q.curPassAtt ?? 0).padStart(3)} | ` +
+          `${(q.supportingCastZ ?? 0).toFixed(2).padStart(5)} ${(q.qbQualityGate ?? 0).toFixed(2).padStart(4)} ${(q.supportAdjZ ?? 0).toFixed(2).padStart(5)} | ` +
+          `${q.injuryLimited ? 'YES' : 'no'}`
+        );
       }
-      if (!hits.length) console.log(`  ${q}: not in depth chart pool`);
-    }
 
-    const injured = cur.depthChartPlayers.filter(p => p.injuryLimited).sort((a, b) => b.rating - a.rating).slice(0, 5);
-    console.log(`\nTop Injured / Limited-GP Stars (${s}):`);
-    for (const h of injured) {
-      console.log(`  ${h.playerName} (${h.team}, ${h.position}) rtg=${h.rating.toFixed(1)} GP=${h.gamesPlayed} sn/G=${h.estSnapsPg.toFixed(1)} LTD_GP`);
+      // Bad-Team Anti-Inflation Audit: Bottom 30 FBS teams by supportingCastZ
+      const qb1s = qbs.filter(q => q.depthRank === 1);
+      const bottom30Teams = qb1s
+        .slice()
+        .sort((a, b) => (a.supportingCastZ ?? 0) - (b.supportingCastZ ?? 0))
+        .slice(0, 30)
+        .sort((a, b) => b.rating - a.rating);
+
+      console.log(`\n==================== 2026 BAD-TEAM ANTI-INFLATION AUDIT (Bottom 30 Casts) ====================`);
+      bottom30Teams.forEach((q, i) => {
+        const rk = qbs.indexOf(q) + 1;
+        console.log(
+          `  ${String(i + 1).padStart(2)}. ${q.playerName.padEnd(24)} ${q.team.padEnd(18)} ` +
+          `#${String(rk).padStart(3)} rtg=${q.rating.toFixed(1)} GP=${String(q.gamesPlayed).padStart(2)} att=${String(q.curPassAtt ?? 0).padStart(3)} ` +
+          `prodZ=${(q.prodZ ?? 0).toFixed(2).padStart(5)} cast=${(q.supportingCastZ ?? 0).toFixed(2).padStart(5)} gate=${(q.qbQualityGate ?? 0).toFixed(2)} adj=${(q.supportAdjZ ?? 0).toFixed(2)}`
+        );
+      });
     }
   }
 }

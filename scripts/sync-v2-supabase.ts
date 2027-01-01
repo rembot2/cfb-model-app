@@ -677,7 +677,7 @@ async function main() {
       season: s, throughWeek: 0, roster: rostersBySeason[s], priorRosters: rostersBySeason,
       recruits: allRecruits, weeklyBySeason, teamSeasonStats: allTeamStats,
       teamConferences: confBySeason, seasonContexts, returningProd: retRows, fbsTeams: fbsSet,
-      offCoachVotByTeam
+      offCoachVotByTeam, enableRbV45: true
     });
     engPreBySeason.set(s, engPre);
 
@@ -687,7 +687,7 @@ async function main() {
     }
 
     const qbCurCtx = buildQbPassDefContext(s, 99, seasonContexts[s - 1]);
-    // Compute v4.3 offTalentZ reference so QB ratings have strict 0.00 drift from locked v4.3
+    // Compute v4.3 offTalentZ + overallRosterTalentZ reference so QB & all 7 other non-RB rooms have strict 0.00 drift
     const v43Ref = computePlayerRatingsThroughWeek({
       season: s, throughWeek: 99, roster: rostersBySeason[s], priorRosters: rostersBySeason,
       recruits: allRecruits, weeklyBySeason, teamSeasonStats: allTeamStats,
@@ -702,7 +702,9 @@ async function main() {
       qbCurrentSeasonContext: qbCurCtx,
       nonQbCurrentSeasonContext: qbCurCtx,
       nonQbOppAdjAlpha,
-      qbOffTalentOverride: v43Ref.qbOffTalentByTeam
+      qbOffTalentOverride: v43Ref.qbOffTalentByTeam,
+      qbOverallRosterTalentOverride: v43Ref.qbOverallRosterTalentByTeam,
+      enableRbV45: true
     });
     engCurBySeason.set(s, engCur);
 
@@ -853,7 +855,8 @@ async function main() {
             offCoachVotByTeam: offCoachVotMapBySeason.get(season),
             qbCurrentSeasonContext: qbWkCtx,
             nonQbCurrentSeasonContext: wkNonQbCtx,
-            nonQbOppAdjAlpha
+            nonQbOppAdjAlpha,
+            enableRbV45: true
           });
       engByWk.set(wk, engWk);
 

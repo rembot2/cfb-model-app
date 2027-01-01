@@ -583,12 +583,16 @@ async function main() {
   }
 
   const qbCtxMode = process.argv.includes('--qb-ctx-mode') ? process.argv[process.argv.indexOf('--qb-ctx-mode') + 1] : 'smooth6';
-  const nonQbAlphaMode = process.argv.includes('--nonqb-alpha') ? process.argv[process.argv.indexOf('--nonqb-alpha') + 1] : 'base';
-  const nonQbOppAdjAlpha = nonQbAlphaMode === 'low'
-    ? { rb: 0.75, wr: 0.75, te: 0.75, dl: 0.16, lb: 0.16, cb: 0.16, s: 0.16 }
-    : nonQbAlphaMode === 'mild'
-      ? { rb: 1.25, wr: 1.25, te: 1.25, dl: 0.30, lb: 0.30, cb: 0.30, s: 0.30 }
-      : { rb: 1.0, wr: 1.0, te: 1.0, dl: 0.22, lb: 0.22, cb: 0.22, s: 0.22 };
+  const nonQbAlphaMode = process.argv.includes('--nonqb-alpha') ? process.argv[process.argv.indexOf('--nonqb-alpha') + 1] : 'v46_100';
+  const nonQbOppAdjAlpha = nonQbAlphaMode === 'v46'
+    ? { rb: 0.75, wr: 1.0, te: 1.0, dl: 0.22, lb: 0.22, cb: 0.22, s: 0.22 }
+    : nonQbAlphaMode === 'v46_100'
+      ? { rb: 1.00, wr: 1.0, te: 1.0, dl: 0.22, lb: 0.22, cb: 0.22, s: 0.22 }
+    : nonQbAlphaMode === 'low'
+      ? { rb: 0.75, wr: 0.75, te: 0.75, dl: 0.16, lb: 0.16, cb: 0.16, s: 0.16 }
+      : nonQbAlphaMode === 'mild'
+        ? { rb: 1.25, wr: 1.25, te: 1.25, dl: 0.30, lb: 0.30, cb: 0.30, s: 0.30 }
+        : { rb: 1.0, wr: 1.0, te: 1.0, dl: 0.22, lb: 0.22, cb: 0.22, s: 0.22 };
   const buildFullSmooth4Context = (season: number, throughWeek: number, prevCtx?: PlayerEngineSeasonContext): PlayerEngineSeasonContext | undefined => {
     if (qbCtxMode === 'prev' && throughWeek < 99) return prevCtx;
     const wCur = throughWeek >= 99 ? 1.0
@@ -677,7 +681,7 @@ async function main() {
       season: s, throughWeek: 0, roster: rostersBySeason[s], priorRosters: rostersBySeason,
       recruits: allRecruits, weeklyBySeason, teamSeasonStats: allTeamStats,
       teamConferences: confBySeason, seasonContexts, returningProd: retRows, fbsTeams: fbsSet,
-      offCoachVotByTeam, enableRbV45: true
+      offCoachVotByTeam, nonQbOppAdjAlpha, enableRbV45: true, enableRbV46: true, rbRelYpcMode: 'drop'
     });
     engPreBySeason.set(s, engPre);
 
@@ -704,7 +708,9 @@ async function main() {
       nonQbOppAdjAlpha,
       qbOffTalentOverride: v43Ref.qbOffTalentByTeam,
       qbOverallRosterTalentOverride: v43Ref.qbOverallRosterTalentByTeam,
-      enableRbV45: true
+      enableRbV45: true,
+      enableRbV46: true,
+      rbRelYpcMode: 'drop'
     });
     engCurBySeason.set(s, engCur);
 
@@ -856,7 +862,9 @@ async function main() {
             qbCurrentSeasonContext: qbWkCtx,
             nonQbCurrentSeasonContext: wkNonQbCtx,
             nonQbOppAdjAlpha,
-            enableRbV45: true
+            enableRbV45: true,
+            enableRbV46: true,
+            rbRelYpcMode: 'drop'
           });
       engByWk.set(wk, engWk);
 

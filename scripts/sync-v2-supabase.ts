@@ -583,9 +583,17 @@ async function main() {
   }
 
   const qbCtxMode = process.argv.includes('--qb-ctx-mode') ? process.argv[process.argv.indexOf('--qb-ctx-mode') + 1] : 'smooth6';
-  const nonQbAlphaMode = process.argv.includes('--nonqb-alpha') ? process.argv[process.argv.indexOf('--nonqb-alpha') + 1] : 'v46_100';
-  const nonQbOppAdjAlpha = nonQbAlphaMode === 'v46'
-    ? { rb: 0.75, wr: 1.0, te: 1.0, dl: 0.22, lb: 0.22, cb: 0.22, s: 0.22 }
+  const nonQbAlphaMode = process.argv.includes('--nonqb-alpha') ? process.argv[process.argv.indexOf('--nonqb-alpha') + 1] : 'v46c_085';
+  const nonQbOppAdjAlpha = nonQbAlphaMode === 'v46c_085'
+    ? { rb: 0.85, wr: 1.0, te: 1.0, dl: 0.22, lb: 0.22, cb: 0.22, s: 0.22 }
+    : nonQbAlphaMode === 'v46c_090'
+      ? { rb: 0.90, wr: 1.0, te: 1.0, dl: 0.22, lb: 0.22, cb: 0.22, s: 0.22 }
+    : nonQbAlphaMode === 'v46c_095'
+      ? { rb: 0.95, wr: 1.0, te: 1.0, dl: 0.22, lb: 0.22, cb: 0.22, s: 0.22 }
+    : nonQbAlphaMode === 'v46'
+      ? { rb: 0.75, wr: 1.0, te: 1.0, dl: 0.22, lb: 0.22, cb: 0.22, s: 0.22 }
+    : nonQbAlphaMode === 'v46b_075'
+      ? { rb: 0.75, wr: 1.0, te: 1.0, dl: 0.22, lb: 0.22, cb: 0.22, s: 0.22 }
     : nonQbAlphaMode === 'v46_100'
       ? { rb: 1.00, wr: 1.0, te: 1.0, dl: 0.22, lb: 0.22, cb: 0.22, s: 0.22 }
     : nonQbAlphaMode === 'low'
@@ -681,7 +689,7 @@ async function main() {
       season: s, throughWeek: 0, roster: rostersBySeason[s], priorRosters: rostersBySeason,
       recruits: allRecruits, weeklyBySeason, teamSeasonStats: allTeamStats,
       teamConferences: confBySeason, seasonContexts, returningProd: retRows, fbsTeams: fbsSet,
-      offCoachVotByTeam, nonQbOppAdjAlpha, enableRbV45: true, enableRbV46: true, rbRelYpcMode: 'drop'
+      offCoachVotByTeam, nonQbOppAdjAlpha, enableRbV45: true, enableRbV46: true, enableRbV46b: true, enableRbV46c: true, rbRelYpcMode: 'drop'
     });
     engPreBySeason.set(s, engPre);
 
@@ -710,6 +718,8 @@ async function main() {
       qbOverallRosterTalentOverride: v43Ref.qbOverallRosterTalentByTeam,
       enableRbV45: true,
       enableRbV46: true,
+      enableRbV46b: true,
+      enableRbV46c: true,
       rbRelYpcMode: 'drop'
     });
     engCurBySeason.set(s, engCur);
@@ -864,6 +874,8 @@ async function main() {
             nonQbOppAdjAlpha,
             enableRbV45: true,
             enableRbV46: true,
+            enableRbV46b: true,
+            enableRbV46c: true,
             rbRelYpcMode: 'drop'
           });
       engByWk.set(wk, engWk);

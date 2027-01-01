@@ -8,6 +8,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createClient } from '@supabase/supabase-js';
+import { fitWeightedRidge, type RidgeObservation } from '../lib/model/ridge';
 import {
   computePlayerRatingsThroughWeek,
   type V4WeeklyPlayerGame,
@@ -45,19 +46,20 @@ function loadWeeklySeason(season: number): V4WeeklyPlayerGame[] {
   return out;
 }
 
-// Locked live Phase 8 (v4.1) 2026 baseline from Supabase
-const BEFORE_V41_2026: Record<string, { rank: number; rtg: number }> = {
-  'Julian Sayin': { rank: 2, rtg: 92.85 },
-  'Hauss Hejny': { rank: 1, rtg: 93.01 },
-  'Austin Novosad': { rank: 58, rtg: 82.23 },
-  'Michael Van Buren': { rank: 168, rtg: 78.06 },
-  'Drew Mestemaker': { rank: 5, rtg: 89.53 },
-  'LaNorris Sellers': { rank: 33, rtg: 84.27 },
-  'Anthony Colandrea': { rank: 57, rtg: 82.31 },
-  'Rocco Becht': { rank: 65, rtg: 81.79 },
-  'Jaron-Keawe Sagapolutele': { rank: 89, rtg: 80.59 },
-  'Jared Curtis': { rank: 97, rtg: 80.18 },
-  'Jonas Williams': { rank: 108, rtg: 79.84 }
+// Locked live Phase 8 (v4.2) 2026 baseline from Supabase
+const BEFORE_V42_2026: Record<string, { rank: number; rtg: number }> = {
+  'Julian Sayin': { rank: 1, rtg: 92.87 },
+  'Hauss Hejny': { rank: 2, rtg: 92.19 },
+  'Drew Mestemaker': { rank: 4, rtg: 89.72 },
+  'Lincoln Kienholz': { rank: 5, rtg: 89.72 },
+  'LaNorris Sellers': { rank: 35, rtg: 84.02 },
+  'Anthony Colandrea': { rank: 54, rtg: 82.26 },
+  'Rocco Becht': { rank: 63, rtg: 81.78 },
+  'Austin Novosad': { rank: 67, rtg: 81.50 },
+  'Jared Curtis': { rank: 89, rtg: 80.90 },
+  'Jaron-Keawe Sagapolutele': { rank: 90, rtg: 80.77 },
+  'Jonas Williams': { rank: 106, rtg: 79.84 },
+  'Michael Van Buren': { rank: 159, rtg: 78.16 }
 };
 
 function normK(s: string) {
@@ -67,12 +69,41 @@ function normK(s: string) {
 async function main() {
   const env = loadEnvLocal();
   const sb = createClient(env.SUPABASE_URL, env.SUPABASE_SERVICE_ROLE_KEY, { auth: { persistSession: false } });
-  const { data: histRidge } = await sb
-    .from('historical_season_ridge')
-    .select('season,team,games,ridge_off_z,ridge_def_z,ridge_rush_off_z,ridge_rush_def_z,ridge_pass_off_z,ridge_pass_def_z')
-    .gte('season', 2021)
-    .lte('season', 2025)
-    .limit(2000);
+  const [{ data: histRidge }, { data: votRows }] = await Promise.all([
+    sb
+      .from('historical_season_ridge')
+      .select('season,team,games,ridge_off_z,ridge_def_z,ridge_rush_off_z,ridge_rush_def_z,ridge_pass_off_z,ridge_pass_def_z')
+      .gte('season', 2021)
+      .lte('season', 2025)
+      .limit(2000),
+    sb
+      .from('coach_vot_ratings')
+      .select('season,team,off_coach_vot')
+      .eq('season', 2026)
+      .limit(500)
+  ]);
+
+  const offCoachVotByTeam: Record<string, number> = {};
+  for (const r of votRows || []) {
+    if (r.team && Number.isFinite(Number(r.off_coach_vot))) {
+      offCoachVotByTeam[String(r.team)] = Number(r.off_coach_vot);
+    }
+  }
+
+  // Fetch full 2026 team_game_stats (paginated) for current-season QB opponent-defense Ridge context
+  const stats26: any[] = [];
+  for (let from = 0; ; from += 1000) {
+    const { data } = await sb
+      .from('team_game_stats')
+      .select('cfbd_game_id,team,opponent,is_home,pass_ppa_off')
+      .eq('season', 2026)
+      .not('pass_ppa_off', 'is', null)
+      .order('id')
+      .range(from, from + 999);
+    if (!data?.length) break;
+    stats26.push(...data);
+    if (data.length < 1000) break;
+  }
 
   const allRecruits = [2017, 2018, 2019, 2020, 2021, 2022, 2023, 2024, 2025, 2026]
     .filter(y => fs.existsSync(path.join(P3_DIR, `recruiting-${y}.json`)))
@@ -105,12 +136,43 @@ async function main() {
     seasonCtx[y] = ctx;
   }
 
+  const fcsArgIdx = process.argv.indexOf('--fcs-weight');
+  const fcsGameWeight = fcsArgIdx >= 0 ? Number(process.argv[fcsArgIdx + 1]) : undefined;
+
   const s = 2026;
   const fbsTeams = new Set<string>((confs[s] || []).map((c: any) => String(c.school)));
+
+  // Build actual 2026 ridgePassDefZ for throughWeek=99 QB opponent adjustment
+  const seen26 = new Set<string>();
+  const obs26: RidgeObservation[] = [];
+  const tSet26 = new Set<string>();
+  for (const r of stats26) {
+    if (!fbsTeams.has(r.team) || !fbsTeams.has(r.opponent)) continue;
+    const k = `${r.cfbd_game_id}|${r.team}|${r.opponent}`;
+    if (seen26.has(k)) continue;
+    seen26.add(k);
+    tSet26.add(r.team); tSet26.add(r.opponent);
+    obs26.push({
+      offTeam: r.team, defTeam: r.opponent, value: Number(r.pass_ppa_off),
+      weight: 1, siteIndicator: r.is_home === true ? 1 : r.is_home === false ? -1 : 0
+    });
+  }
+  const ts26 = [...tSet26].sort();
+  const fit26 = fitWeightedRidge(ts26, obs26, 2.0);
+  const rawDef26 = ts26.map(t => fit26.def[t]);
+  const m26 = rawDef26.reduce((a, b) => a + b, 0) / Math.max(1, rawDef26.length);
+  const sd26 = Math.sqrt(rawDef26.reduce((a, b) => a + (b - m26) ** 2, 0) / Math.max(1, rawDef26.length)) || 1;
+  const ridgePassDefZ26: Record<string, number> = {};
+  for (const t of ts26) ridgePassDefZ26[t] = -((fit26.def[t] - m26) / sd26);
+  const qbCurrentSeasonContext: PlayerEngineSeasonContext = {
+    season: 2026, ridgeOffZ: {}, ridgeDefZ: ridgePassDefZ26, ridgeRushOffZ: {}, ridgeRushDefZ: {},
+    ridgePassOffZ: {}, ridgePassDefZ: ridgePassDefZ26, avgOppDefZ: {}, advByTeam: new Map()
+  };
+
   const pre = computePlayerRatingsThroughWeek({
     season: s, throughWeek: 0, roster: rosters[s], priorRosters: rosters,
     recruits: allRecruits, weeklyBySeason: weekly, teamConferences: confs,
-    seasonContexts: seasonCtx, fbsTeams
+    seasonContexts: seasonCtx, fbsTeams, offCoachVotByTeam, fcsGameWeight
   });
   const preMap = new Map<string, number>();
   for (const pl of pre.depthChartPlayers) {
@@ -119,36 +181,37 @@ async function main() {
   const cur = computePlayerRatingsThroughWeek({
     season: s, throughWeek: 99, roster: rosters[s], priorRosters: rosters,
     recruits: allRecruits, weeklyBySeason: weekly, teamConferences: confs,
-    seasonContexts: seasonCtx, preseasonLookup: preMap, fbsTeams
+    seasonContexts: seasonCtx, preseasonLookup: preMap, fbsTeams, offCoachVotByTeam, fcsGameWeight,
+    qbCurrentSeasonContext
   });
 
   const qbs = cur.depthChartPlayers.filter(p => p.position === 'QB').sort((a, b) => b.rating - a.rating);
-  console.log(`\n==================== 2026 v4.2 TOP 15 QBs (Live Ridge Contexts) ====================`);
-  qbs.slice(0, 15).forEach((p, i) => {
+  console.log(`\n==================== 2026 v4.3 TOP 20 QBs (fcsWeight=${fcsGameWeight ?? 0.20}) ====================`);
+  qbs.slice(0, 20).forEach((p, i) => {
     console.log(
       `  ${String(i + 1).padStart(2)}. ${p.playerName.padEnd(24)} ${p.team.padEnd(18)} ` +
-      `rtg=${p.rating.toFixed(2)} GP=${String(p.gamesPlayed).padStart(2)} att=${String(p.curPassAtt ?? 0).padStart(3)} ` +
-      `own=${(p.supportingCastZ ?? 0).toFixed(2).padStart(5)} opp=${(p.avgOppRosterTalentZ ?? 0).toFixed(2).padStart(5)} ` +
-      `rel=${(p.relativeCastZ ?? 0).toFixed(2).padStart(5)} tap=${(p.absCastTaper ?? 0).toFixed(2)} ` +
-      `gate=${(p.qbQualityGate ?? 0).toFixed(2)} adj=${(p.supportAdjZ ?? 0).toFixed(2).padStart(5)}` +
+      `rtg=${p.rating.toFixed(2)} GP=${String(p.gamesPlayed).padStart(2)} att=${String(Math.round(p.curPassAtt ?? 0)).padStart(3)} ` +
+      `pBase=${(p.passBaseZ ?? 0).toFixed(2).padStart(5)} rBon=${(p.rushBonusZ ?? 0).toFixed(2)} yth=${(p.youthAdjZ ?? 0).toFixed(2)} ` +
+      `cVot=${(p.offCoachVotZ ?? 0).toFixed(2).padStart(5)} own=${(p.supportingCastZ ?? 0).toFixed(2).padStart(5)} ` +
+      `rel=${(p.relativeCastZ ?? 0).toFixed(2).padStart(5)} adj=${(p.supportAdjZ ?? 0).toFixed(2).padStart(5)}` +
       `${p.injuryLimited ? ' LTD_GP' : ''}`
     );
   });
 
-  console.log(`\n==================== 2026 BEFORE (v4.1 Live) vs AFTER (v4.2) TARGET QBs ====================`);
-  console.log(`Player                     | Team              | v4.1 Rk (Rtg)   | v4.2 Rk (Rtg)   | Own   Opp   Rel   Tap  Gate  Adj   | OLrel | LTD`);
-  for (const target of Object.keys(BEFORE_V41_2026)) {
-    const b = BEFORE_V41_2026[target];
+  console.log(`\n==================== 2026 BEFORE (v4.2 Live) vs AFTER (v4.3) TARGET QBs ====================`);
+  console.log(`Player                     | Team              | v4.2 Rk (Rtg)  | v4.3 Rk (Rtg)  | pBase  rBon  yth  | cVot   own    opp    rel    gate  adj   | OLrel | LTD`);
+  for (const target of Object.keys(BEFORE_V42_2026)) {
+    const b = BEFORE_V42_2026[target];
     const idx = qbs.findIndex(q => q.playerName.toLowerCase().includes(target.toLowerCase()));
     if (idx < 0) { console.log(`${target}: MISSING`); continue; }
     const q = qbs[idx];
     console.log(
       `${q.playerName.padEnd(26)} | ${q.team.padEnd(17)} | ` +
-      `#${String(b.rank).padStart(3)} (${b.rtg.toFixed(2).padStart(5)})    | ` +
-      `#${String(idx + 1).padStart(3)} (${q.rating.toFixed(2).padStart(5)})    | ` +
-      `${(q.supportingCastZ ?? 0).toFixed(2).padStart(5)} ${(q.avgOppRosterTalentZ ?? 0).toFixed(2).padStart(5)} ` +
-      `${(q.relativeCastZ ?? 0).toFixed(2).padStart(5)} ${(q.absCastTaper ?? 0).toFixed(2).padStart(4)} ` +
-      `${(q.qbQualityGate ?? 0).toFixed(2).padStart(4)} ${(q.supportAdjZ ?? 0).toFixed(2).padStart(5)} | ` +
+      `#${String(b.rank).padStart(3)} (${b.rtg.toFixed(2).padStart(5)})   | ` +
+      `#${String(idx + 1).padStart(3)} (${q.rating.toFixed(2).padStart(5)})   | ` +
+      `${(q.passBaseZ ?? 0).toFixed(2).padStart(5)}  ${(q.rushBonusZ ?? 0).toFixed(2)}  ${(q.youthAdjZ ?? 0).toFixed(2)} | ` +
+      `${(q.offCoachVotZ ?? 0).toFixed(2).padStart(5)}  ${(q.supportingCastZ ?? 0).toFixed(2).padStart(5)}  ${(q.avgOppRosterTalentZ ?? 0).toFixed(2).padStart(5)}  ` +
+      `${(q.relativeCastZ ?? 0).toFixed(2).padStart(5)}  ${(q.qbQualityGate ?? 0).toFixed(2)}  ${(q.supportAdjZ ?? 0).toFixed(2).padStart(5)} | ` +
       `${(q.olReliefZ ?? 0).toFixed(2).padStart(5)} | ${q.injuryLimited ? 'YES' : 'no'}`
     );
   }
@@ -166,9 +229,9 @@ async function main() {
     const rk = qbs.indexOf(q) + 1;
     console.log(
       `  ${String(i + 1).padStart(2)}. ${q.playerName.padEnd(24)} ${q.team.padEnd(18)} ` +
-      `#${String(rk).padStart(3)} rtg=${q.rating.toFixed(2)} prodZ=${(q.prodZ ?? 0).toFixed(2).padStart(5)} ` +
-      `own=${(q.supportingCastZ ?? 0).toFixed(2).padStart(5)} opp=${(q.avgOppRosterTalentZ ?? 0).toFixed(2).padStart(5)} ` +
-      `rel=${(q.relativeCastZ ?? 0).toFixed(2).padStart(5)} tap=${(q.absCastTaper ?? 0).toFixed(2)} gate=${(q.qbQualityGate ?? 0).toFixed(2)} adj=${(q.supportAdjZ ?? 0).toFixed(2)}`
+      `#${String(rk).padStart(3)} rtg=${q.rating.toFixed(2)} pBase=${(q.passBaseZ ?? 0).toFixed(2).padStart(5)} ` +
+      `own=${(q.supportingCastZ ?? 0).toFixed(2).padStart(5)} rel=${(q.relativeCastZ ?? 0).toFixed(2).padStart(5)} ` +
+      `gate=${(q.qbQualityGate ?? 0).toFixed(2)} adj=${(q.supportAdjZ ?? 0).toFixed(2)}`
     );
   });
 }

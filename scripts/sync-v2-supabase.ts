@@ -582,54 +582,92 @@ async function main() {
     offCoachVotMapBySeason.set(s, m);
   }
 
-  const qbCtxMode = process.argv.includes('--qb-ctx-mode') ? process.argv[process.argv.indexOf('--qb-ctx-mode') + 1] : 'smooth4';
-  const buildQbPassDefContext = (season: number, throughWeek: number, prevCtx?: PlayerEngineSeasonContext): PlayerEngineSeasonContext | undefined => {
+  const qbCtxMode = process.argv.includes('--qb-ctx-mode') ? process.argv[process.argv.indexOf('--qb-ctx-mode') + 1] : 'smooth6';
+  const nonQbAlphaMode = process.argv.includes('--nonqb-alpha') ? process.argv[process.argv.indexOf('--nonqb-alpha') + 1] : 'base';
+  const nonQbOppAdjAlpha = nonQbAlphaMode === 'low'
+    ? { rb: 0.75, wr: 0.75, te: 0.75, dl: 0.16, lb: 0.16, cb: 0.16, s: 0.16 }
+    : nonQbAlphaMode === 'mild'
+      ? { rb: 1.25, wr: 1.25, te: 1.25, dl: 0.30, lb: 0.30, cb: 0.30, s: 0.30 }
+      : { rb: 1.0, wr: 1.0, te: 1.0, dl: 0.22, lb: 0.22, cb: 0.22, s: 0.22 };
+  const buildFullSmooth4Context = (season: number, throughWeek: number, prevCtx?: PlayerEngineSeasonContext): PlayerEngineSeasonContext | undefined => {
     if (qbCtxMode === 'prev' && throughWeek < 99) return prevCtx;
     const wCur = throughWeek >= 99 ? 1.0
+      : qbCtxMode === 'smooth6' ? clamp((throughWeek - 5) / 8, 0, 0.75)
       : qbCtxMode === 'smooth4' ? clamp((throughWeek - 3) / 7, 0, 1)
       : clamp(throughWeek / 6, 0, 1);
     if (wCur <= 0) return prevCtx;
     const sRows = sbStats.filter(r =>
       r.season === season &&
-      r.pass_ppa_off != null &&
       fbsSet.has(r.team) &&
       fbsSet.has(r.opponent) &&
       (throughWeek >= 99 || r.week <= throughWeek)
     );
     if (sRows.length < 30) return prevCtx;
-    const seen = new Set<string>();
-    const obs: RidgeObservation[] = [];
-    const tSet = new Set<string>();
-    for (const r of sRows) {
-      const k = r.cfbd_game_id != null
-        ? `${r.cfbd_game_id}|${r.team}|${r.opponent}`
-        : `${r.season}|${r.week}|${r.team}|${r.opponent}`;
-      if (seen.has(k)) continue;
-      seen.add(k);
-      tSet.add(r.team); tSet.add(r.opponent);
-      obs.push({
-        offTeam: r.team, defTeam: r.opponent, value: Number(r.pass_ppa_off),
-        weight: 1, siteIndicator: r.neutral_site ? 0 : r.is_home === true ? 1 : r.is_home === false ? -1 : 0
-      });
-    }
-    const ts = [...tSet].sort();
-    const lam = qbCtxMode === 'smooth4' && throughWeek < 99 ? 4.0 : BEST_LAMBDA;
-    const fit = fitWeightedRidge(ts, obs, lam);
-    const raw = ts.map(t => fit.def[t]);
-    const m = raw.reduce((a, b) => a + b, 0) / Math.max(1, raw.length);
-    const sd = Math.sqrt(raw.reduce((a, b) => a + (b - m) ** 2, 0) / Math.max(1, raw.length)) || 1;
-    const curZ: Record<string, number> = {};
-    for (const t of ts) curZ[t] = -((fit.def[t] - m) / sd);
-    const blended: Record<string, number> = {};
-    for (const t of new Set([...ts, ...Object.keys(prevCtx?.ridgePassDefZ || {})])) {
-      const c = curZ[t];
-      const p = prevCtx?.ridgePassDefZ?.[t] ?? 0;
-      blended[t] = c !== undefined ? wCur * c + (1 - wCur) * p : p;
-    }
-    return {
-      season, ridgeOffZ: {}, ridgeDefZ: blended, ridgeRushOffZ: {}, ridgeRushDefZ: {},
-      ridgePassOffZ: {}, ridgePassDefZ: blended, avgOppDefZ: {}, advByTeam: new Map()
+    const lam = qbCtxMode === 'smooth6' && throughWeek < 99 ? 6.0
+      : qbCtxMode === 'smooth4' && throughWeek < 99 ? 4.0
+      : BEST_LAMBDA;
+    const fitSide = (field: 'ppa_off' | 'rush_ppa_off' | 'pass_ppa_off') => {
+      const seen = new Set<string>();
+      const obs: RidgeObservation[] = [];
+      const tSet = new Set<string>();
+      for (const r of sRows) {
+        const val = r[field];
+        if (val == null) continue;
+        const k = r.cfbd_game_id != null
+          ? `${r.cfbd_game_id}|${r.team}|${r.opponent}`
+          : `${r.season}|${r.week}|${r.team}|${r.opponent}`;
+        if (seen.has(k)) continue;
+        seen.add(k);
+        tSet.add(r.team); tSet.add(r.opponent);
+        obs.push({
+          offTeam: r.team, defTeam: r.opponent, value: Number(val),
+          weight: 1, siteIndicator: r.neutral_site ? 0 : r.is_home === true ? 1 : r.is_home === false ? -1 : 0
+        });
+      }
+      const ts = [...tSet].sort();
+      if (obs.length < 20) return null;
+      const fit = fitWeightedRidge(ts, obs, lam);
+      const rawO = ts.map(t => fit.off[t]);
+      const rawD = ts.map(t => fit.def[t]);
+      const mO = rawO.reduce((a, b) => a + b, 0) / Math.max(1, rawO.length);
+      const sdO = Math.sqrt(rawO.reduce((a, b) => a + (b - mO) ** 2, 0) / Math.max(1, rawO.length)) || 1;
+      const mD = rawD.reduce((a, b) => a + b, 0) / Math.max(1, rawD.length);
+      const sdD = Math.sqrt(rawD.reduce((a, b) => a + (b - mD) ** 2, 0) / Math.max(1, rawD.length)) || 1;
+      const off: Record<string, number> = {};
+      const def: Record<string, number> = {};
+      for (const t of ts) {
+        off[t] = (fit.off[t] - mO) / sdO;
+        def[t] = -((fit.def[t] - mD) / sdD);
+      }
+      return { off, def };
     };
+    const blendMap = (cur: Record<string, number> | undefined, prev: Record<string, number> | undefined) => {
+      const out: Record<string, number> = {};
+      const keys = new Set([...Object.keys(cur || {}), ...Object.keys(prev || {})]);
+      for (const t of keys) {
+        const c = cur?.[t];
+        const p = prev?.[t] ?? 0;
+        out[t] = c !== undefined ? wCur * c + (1 - wCur) * p : p;
+      }
+      return out;
+    };
+    const fO = fitSide('ppa_off');
+    const fR = fitSide('rush_ppa_off');
+    const fP = fitSide('pass_ppa_off');
+    return {
+      season,
+      ridgeOffZ: blendMap(fO?.off, prevCtx?.ridgeOffZ),
+      ridgeDefZ: blendMap(fO?.def, prevCtx?.ridgeDefZ),
+      ridgeRushOffZ: blendMap(fR?.off, prevCtx?.ridgeRushOffZ),
+      ridgeRushDefZ: blendMap(fR?.def, prevCtx?.ridgeRushDefZ),
+      ridgePassOffZ: blendMap(fP?.off, prevCtx?.ridgePassOffZ),
+      ridgePassDefZ: blendMap(fP?.def, prevCtx?.ridgePassDefZ),
+      avgOppDefZ: {},
+      advByTeam: new Map()
+    };
+  };
+  const buildQbPassDefContext = (season: number, throughWeek: number, prevCtx?: PlayerEngineSeasonContext): PlayerEngineSeasonContext | undefined => {
+    return buildFullSmooth4Context(season, throughWeek, prevCtx);
   };
 
   for (const s of [2022, 2023, 2024, 2025, 2026]) {
@@ -649,11 +687,22 @@ async function main() {
     }
 
     const qbCurCtx = buildQbPassDefContext(s, 99, seasonContexts[s - 1]);
-    const engCur = computePlayerRatingsThroughWeek({
+    // Compute v4.3 offTalentZ reference so QB ratings have strict 0.00 drift from locked v4.3
+    const v43Ref = computePlayerRatingsThroughWeek({
       season: s, throughWeek: 99, roster: rostersBySeason[s], priorRosters: rostersBySeason,
       recruits: allRecruits, weeklyBySeason, teamSeasonStats: allTeamStats,
       teamConferences: confBySeason, seasonContexts, returningProd: retRows,
       preseasonLookup: preMap, fbsTeams: fbsSet, offCoachVotByTeam, qbCurrentSeasonContext: qbCurCtx
+    });
+    const engCur = computePlayerRatingsThroughWeek({
+      season: s, throughWeek: 99, roster: rostersBySeason[s], priorRosters: rostersBySeason,
+      recruits: allRecruits, weeklyBySeason, teamSeasonStats: allTeamStats,
+      teamConferences: confBySeason, seasonContexts, returningProd: retRows,
+      preseasonLookup: preMap, fbsTeams: fbsSet, offCoachVotByTeam,
+      qbCurrentSeasonContext: qbCurCtx,
+      nonQbCurrentSeasonContext: qbCurCtx,
+      nonQbOppAdjAlpha,
+      qbOffTalentOverride: v43Ref.qbOffTalentByTeam
     });
     engCurBySeason.set(s, engCur);
 
@@ -793,6 +842,8 @@ async function main() {
     for (const wk of weeks) {
       // STRICT POINT-IN-TIME: player/unit ratings updated strictly through wk - 1!
       const throughWk = Math.max(0, wk - 1);
+      const qbWkCtx = throughWk === 0 ? undefined : buildQbPassDefContext(season, throughWk, seasonContexts[season - 1]);
+      const wkNonQbCtx = process.argv.includes('--nonqb-prev-inseason') ? seasonContexts[season - 1] : qbWkCtx;
       const engWk = throughWk === 0
         ? engPreBySeason.get(season)!
         : computePlayerRatingsThroughWeek({
@@ -800,7 +851,9 @@ async function main() {
             recruits: allRecruits, weeklyBySeason, teamSeasonStats: allTeamStats,
             teamConferences: confBySeason, seasonContexts, returningProd: retRows, fbsTeams: fbsSet,
             offCoachVotByTeam: offCoachVotMapBySeason.get(season),
-            qbCurrentSeasonContext: buildQbPassDefContext(season, throughWk, seasonContexts[season - 1])
+            qbCurrentSeasonContext: qbWkCtx,
+            nonQbCurrentSeasonContext: wkNonQbCtx,
+            nonQbOppAdjAlpha
           });
       engByWk.set(wk, engWk);
 

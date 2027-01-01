@@ -117,10 +117,14 @@ export type V4PlayerDepthRecord = {
   gamesPlayed: number;
   injuryLimited: boolean;
   updatedThroughWeek: number;
-  // v4.1 QB diagnostic fields (optional, populated for QB audit)
+  // v4.1 / v4.2 QB diagnostic fields (optional, populated for QB audit)
   supportingCastZ?: number;
+  avgOppRosterTalentZ?: number;
+  relativeCastZ?: number;
+  absCastTaper?: number;
   qbQualityGate?: number;
   supportAdjZ?: number;
+  olReliefZ?: number;
   curPassAtt?: number;
   priorPassAtt?: number;
 };
@@ -533,6 +537,7 @@ type SeasonScoredStat = {
   teamGames: number;
   defPd: number;
   defTot: number;
+  opponents?: string[];
 };
 
 export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V4PlayerEngineResult {
@@ -904,7 +909,7 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
           pos: 'QB', subPos: null, gp: x.agg.gp, vol: x.vol, estSnapsPg: x.snapsPg,
           prodZ, passAtt: x.agg.pass_att, passProdZ: prodZ, nonSackPassZ,
           rushAtt: x.agg.rush_car, adjRushAtt: c.adjRushCar, rushProdZ,
-          teamGames: x.tg, defPd: 0, defTot: 0
+          teamGames: x.tg, defPd: 0, defTot: 0, opponents: x.agg.opponents
         });
       }
     }
@@ -1145,14 +1150,20 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
     prevTeam: string | null;
     injuryLimited: boolean;
     priorStarter: boolean;
-    // v4.1 QB metadata
+    // v4.1 / v4.2 QB metadata
     curPassAtt: number;
     curAdjRushAtt: number;
     priorPassAtt: number;
     nonSackPassZ: number;
+    curOpponents?: string[];
+    priorOpponents?: string[];
     supportingCastZ?: number;
+    avgOppRosterTalentZ?: number;
+    relativeCastZ?: number;
+    absCastTaper?: number;
     qbQualityGate?: number;
     supportAdjZ?: number;
+    olReliefZ?: number;
   };
 
   const allByTeamPos = new Map<string, Partial<Record<EnginePositionGroup, InternalPlayer[]>>>();
@@ -1213,6 +1224,8 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
       let curGp = 0, curSnapsPg = 0, prevSnapsPg = 0, prevGp = 0, prevProd = 0, prevStarter = false;
       let curPassAtt = 0, curAdjRushAtt = 0, priorPassAtt = 0, priorSeasonPassAtt = 0;
       let priorOnlyPassW = 0, priorOnlyPassProd = 0, wNonSackZ = 0, wNonSackW = 0;
+      let curOpponents: string[] = [];
+      let priorOpponents: string[] = [];
       let careerVol = 0;
       for (const h of validHist) {
         if (h.pos !== pos && !(DEF_GROUPS.includes(h.pos) && DEF_GROUPS.includes(pos))) continue;
@@ -1236,11 +1249,15 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
             if (h.season === targetSeason) {
               curPassAtt += h.passAtt;
               curAdjRushAtt += h.adjRushAtt ?? 0;
+              if (h.opponents?.length) curOpponents.push(...h.opponents);
             } else {
               priorPassAtt += h.passAtt;
               priorOnlyPassW += h.passAtt * rw;
               priorOnlyPassProd += (h.passProdZ - tPenalty) * h.passAtt * rw;
-              if (h.season === maxPrior) priorSeasonPassAtt += h.passAtt;
+              if (h.season === maxPrior) {
+                priorSeasonPassAtt += h.passAtt;
+                if (h.opponents?.length) priorOpponents.push(...h.opponents);
+              }
             }
             if (h.nonSackPassZ !== undefined) {
               wNonSackZ += h.nonSackPassZ * h.passAtt * rw;
@@ -1332,7 +1349,8 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
         estSnapsPg: round2(displaySnapsPg), depthScore,
         isTransfer, prevTeam: isTransfer ? prevTeam : null,
         injuryLimited, priorStarter: prevStarter,
-        curPassAtt, curAdjRushAtt, priorPassAtt, nonSackPassZ
+        curPassAtt, curAdjRushAtt, priorPassAtt, nonSackPassZ,
+        curOpponents, priorOpponents
       });
     }
 
@@ -1358,7 +1376,39 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
     }
   }
 
-  // 7b. v4.1 Performance-Gated Supporting Cast Adjustment + OL-Blame Partial Sack Relief (QB ONLY!)
+  // 7b. v4.2 Preseason-Anchored, Schedule-Relative Supporting Cast Adjustment + OL-Blame Relief (QB ONLY!)
+  const unitPriorRaw = {} as Record<EnginePositionGroup, Record<string, number>>;
+  const stdUnitPrior = {} as Record<EnginePositionGroup, Record<string, number>>;
+  for (const pos of ALL_GROUPS) {
+    unitPriorRaw[pos] = {};
+    const vals: number[] = [];
+    for (const t of teams) {
+      const list = allByTeamPos.get(t)?.[pos] || [];
+      const w = ENGINE_DEPTH_WEIGHTS[pos];
+      const top = list.slice(0, w.length);
+      let ws = 0, sw = 0;
+      for (let i = 0; i < top.length; i++) { ws += top[i].priorZ * w[i]; sw += w[i]; }
+      const v = sw > 0 ? ws / sw : (isServiceAcademy(t) ? 0 : UNRANKED_PRIOR_Z);
+      unitPriorRaw[pos][t] = v;
+      vals.push(v);
+    }
+    const m = mean(vals), s = stdDev(vals);
+    stdUnitPrior[pos] = {};
+    for (const t of teams) stdUnitPrior[pos][t] = (unitPriorRaw[pos][t] - m) / s;
+  }
+
+  // Overall opponent roster talent prior (offense + defense combined, excluding QB to break circularity)
+  const overallRosterTalentZ: Record<string, number> = {};
+  {
+    const rawComp = teams.map(t => {
+      const offP = 0.40 * stdUnitPrior.OL[t] + 0.35 * stdUnitPrior.WR[t] + 0.15 * stdUnitPrior.RB[t] + 0.10 * stdUnitPrior.TE[t];
+      const defP = 0.35 * stdUnitPrior.DL[t] + 0.25 * stdUnitPrior.LB[t] + 0.25 * stdUnitPrior.CB[t] + 0.15 * stdUnitPrior.S[t];
+      return 0.50 * offP + 0.50 * defP;
+    });
+    const m = mean(rawComp), s = stdDev(rawComp);
+    teams.forEach((t, i) => { overallRosterTalentZ[t] = (rawComp[i] - m) / s; });
+  }
+
   const stdRosterUnitPre = {} as Record<EnginePositionGroup, Record<string, number>>;
   for (const pos of ['OL', 'WR', 'TE', 'RB'] as const) {
     const vals = teams.map(t => unitRosterRaw.get(t)?.[pos] ?? 0);
@@ -1366,30 +1416,68 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
     stdRosterUnitPre[pos] = {};
     teams.forEach((t, i) => { stdRosterUnitPre[pos][t] = (vals[i] - m) / s; });
   }
+
   for (const t of teams) {
-    const teamOlZ = 0.50 * (stdRosterUnitPre.OL[t] ?? 0) + 0.50 * (olUnitEffZ[t] ?? 0);
-    const teamWrZ = stdRosterUnitPre.WR[t] ?? 0;
-    const teamTeRbZ = 0.50 * (stdRosterUnitPre.TE[t] ?? 0) + 0.50 * (stdRosterUnitPre.RB[t] ?? 0);
-    const supportingCastZ = clamp(0.50 * teamOlZ + 0.35 * teamWrZ + 0.15 * teamTeRbZ, -2.5, 2.5);
+    // Pure non-QB offensive cast, anchored 70% to preseason roster talent to break QB -> WR/OL circularity
+    const preOlZ = stdUnitPrior.OL[t] ?? 0;
+    const preWrZ = stdUnitPrior.WR[t] ?? 0;
+    const preTeRbZ = 0.50 * (stdUnitPrior.TE[t] ?? 0) + 0.50 * (stdUnitPrior.RB[t] ?? 0);
+    const preseasonOffCastZ = 0.50 * preOlZ + 0.35 * preWrZ + 0.15 * preTeRbZ;
+
+    const curOlZ = 0.50 * (stdRosterUnitPre.OL[t] ?? 0) + 0.50 * (olUnitEffZ[t] ?? 0);
+    const curWrZ = stdRosterUnitPre.WR[t] ?? 0;
+    const curTeRbZ = 0.50 * (stdRosterUnitPre.TE[t] ?? 0) + 0.50 * (stdRosterUnitPre.RB[t] ?? 0);
+    const currentOffCastZ = 0.50 * curOlZ + 0.35 * curWrZ + 0.15 * curTeRbZ;
+
+    const ownOffCastZ = throughWeek === 0
+      ? clamp(preseasonOffCastZ, -2.5, 2.5)
+      : clamp(0.70 * preseasonOffCastZ + 0.30 * currentOffCastZ, -2.5, 2.5);
+    const ownOlZ = throughWeek === 0
+      ? clamp(preOlZ, -2.5, 2.5)
+      : clamp(0.70 * preOlZ + 0.30 * curOlZ, -2.5, 2.5);
+
     const qbs = allByTeamPos.get(t)?.QB || [];
     for (const qb of qbs) {
+      const opps = (throughWeek > 0 && qb.curOpponents?.length)
+        ? qb.curOpponents
+        : (qb.priorOpponents?.length ? qb.priorOpponents : []);
+      const avgOppRosterTalentZ = opps.length
+        ? mean(opps.map(o => overallRosterTalentZ[o] ?? FCS_CONF_RIDGE_Z))
+        : 0;
+
+      const relativeCastZ = clamp(ownOffCastZ - avgOppRosterTalentZ, -2.5, 2.5);
+      const castDeficit = clamp(-relativeCastZ, 0, 1.5);
+      // Full eligibility when ownOffCastZ <= +0.20; smooth taper +0.20..+0.50; hard 0.0 when >= +0.50
+      const absCastTaper = clamp((0.50 - ownOffCastZ) / 0.30, 0, 1);
+
       const indivQbZ = qb.prodZ !== null ? 0.65 * qb.playerZ + 0.35 * qb.nonSackPassZ : qb.playerZ;
       let qbQualityGate = 0;
-      let supportAdjZ = 0;
+      let castAdjZ = 0;
       let olReliefZ = 0;
-      if (supportingCastZ < 0 && qb.prodZ !== null) {
-        const castDeficit = Math.min(1.5, -supportingCastZ);
-        qbQualityGate = clamp((indivQbZ + 0.35) / 1.35, 0, 1);
-        supportAdjZ = Math.min(0.40, 0.28 * castDeficit * qbQualityGate);
-      } else if (supportingCastZ > 0.50 && qb.prodZ !== null) {
-        supportAdjZ = -0.05 * Math.min(1.5, supportingCastZ - 0.50);
+
+      if (qb.prodZ !== null) {
+        if (ownOffCastZ > 0.50) {
+          // Gentle elite-cast tax on loaded offenses
+          castAdjZ = -0.05 * Math.min(1.5, ownOffCastZ - 0.50);
+        } else if (castDeficit > 0 && absCastTaper > 0) {
+          qbQualityGate = clamp((indivQbZ + 0.35) / 1.35, 0, 1);
+          castAdjZ = clamp(0.28 * castDeficit * absCastTaper * qbQualityGate, 0, 0.38);
+        }
+
+        // Schedule-relative OL sack relief (also gated by ownOlZ < +0.40 & solid non-sack passing)
+        const relOlZ = ownOlZ - avgOppRosterTalentZ;
+        if (relOlZ < -0.30 && ownOlZ < 0.40 && qb.nonSackPassZ > -0.20) {
+          olReliefZ = 0.10 * Math.min(1.2, -relOlZ) * clamp((qb.nonSackPassZ + 0.20) / 1.0, 0, 1);
+        }
       }
-      if (teamOlZ < -0.30 && qb.nonSackPassZ > -0.20 && qb.prodZ !== null) {
-        olReliefZ = 0.10 * Math.min(1.2, -teamOlZ) * clamp((qb.nonSackPassZ + 0.20) / 1.0, 0, 1);
-      }
-      qb.supportingCastZ = round3(supportingCastZ);
+
+      qb.supportingCastZ = round3(ownOffCastZ);
+      qb.avgOppRosterTalentZ = round3(avgOppRosterTalentZ);
+      qb.relativeCastZ = round3(relativeCastZ);
+      qb.absCastTaper = round3(absCastTaper);
       qb.qbQualityGate = round3(qbQualityGate);
-      qb.supportAdjZ = round3(supportAdjZ + olReliefZ);
+      qb.olReliefZ = round3(olReliefZ);
+      qb.supportAdjZ = round3(castAdjZ + olReliefZ);
       qb.playerZ = round3(qb.playerZ + qb.supportAdjZ);
     }
     if (qbs.length) {
@@ -1540,8 +1628,12 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
           injuryLimited: pl.injuryLimited,
           updatedThroughWeek: throughWeek,
           supportingCastZ: pl.supportingCastZ,
+          avgOppRosterTalentZ: pl.avgOppRosterTalentZ,
+          relativeCastZ: pl.relativeCastZ,
+          absCastTaper: pl.absCastTaper,
           qbQualityGate: pl.qbQualityGate,
           supportAdjZ: pl.supportAdjZ,
+          olReliefZ: pl.olReliefZ,
           curPassAtt: pl.curPassAtt,
           priorPassAtt: pl.priorPassAtt
         });

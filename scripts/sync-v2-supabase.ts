@@ -28,6 +28,7 @@ import {
   type V4RosterPlayer,
   type V4WeeklyPlayerGame
 } from '../lib/model/player-engine';
+import { computeGameClv } from '../lib/model/clv';
 import {
   calculateMatchupAdvantages,
   formatModelSpread,
@@ -571,12 +572,74 @@ async function main() {
   const playerRatingLookupBySeason = new Map<number, Map<string, number>>();
   const playerRatingLookupGlobal = new Map<string, number>();
 
+  const offCoachVotMapBySeason = new Map<number, Record<string, number>>();
+  for (const s of [2022, 2023, 2024, 2025, 2026]) {
+    const comb = votBySeason.get(s) || {};
+    const m: Record<string, number> = {};
+    for (const [team, v] of Object.entries(comb)) {
+      if (v && Number.isFinite(Number(v.offVot))) m[team] = Number(v.offVot);
+    }
+    offCoachVotMapBySeason.set(s, m);
+  }
+
+  const qbCtxMode = process.argv.includes('--qb-ctx-mode') ? process.argv[process.argv.indexOf('--qb-ctx-mode') + 1] : 'smooth4';
+  const buildQbPassDefContext = (season: number, throughWeek: number, prevCtx?: PlayerEngineSeasonContext): PlayerEngineSeasonContext | undefined => {
+    if (qbCtxMode === 'prev' && throughWeek < 99) return prevCtx;
+    const wCur = throughWeek >= 99 ? 1.0
+      : qbCtxMode === 'smooth4' ? clamp((throughWeek - 3) / 7, 0, 1)
+      : clamp(throughWeek / 6, 0, 1);
+    if (wCur <= 0) return prevCtx;
+    const sRows = sbStats.filter(r =>
+      r.season === season &&
+      r.pass_ppa_off != null &&
+      fbsSet.has(r.team) &&
+      fbsSet.has(r.opponent) &&
+      (throughWeek >= 99 || r.week <= throughWeek)
+    );
+    if (sRows.length < 30) return prevCtx;
+    const seen = new Set<string>();
+    const obs: RidgeObservation[] = [];
+    const tSet = new Set<string>();
+    for (const r of sRows) {
+      const k = r.cfbd_game_id != null
+        ? `${r.cfbd_game_id}|${r.team}|${r.opponent}`
+        : `${r.season}|${r.week}|${r.team}|${r.opponent}`;
+      if (seen.has(k)) continue;
+      seen.add(k);
+      tSet.add(r.team); tSet.add(r.opponent);
+      obs.push({
+        offTeam: r.team, defTeam: r.opponent, value: Number(r.pass_ppa_off),
+        weight: 1, siteIndicator: r.neutral_site ? 0 : r.is_home === true ? 1 : r.is_home === false ? -1 : 0
+      });
+    }
+    const ts = [...tSet].sort();
+    const lam = qbCtxMode === 'smooth4' && throughWeek < 99 ? 4.0 : BEST_LAMBDA;
+    const fit = fitWeightedRidge(ts, obs, lam);
+    const raw = ts.map(t => fit.def[t]);
+    const m = raw.reduce((a, b) => a + b, 0) / Math.max(1, raw.length);
+    const sd = Math.sqrt(raw.reduce((a, b) => a + (b - m) ** 2, 0) / Math.max(1, raw.length)) || 1;
+    const curZ: Record<string, number> = {};
+    for (const t of ts) curZ[t] = -((fit.def[t] - m) / sd);
+    const blended: Record<string, number> = {};
+    for (const t of new Set([...ts, ...Object.keys(prevCtx?.ridgePassDefZ || {})])) {
+      const c = curZ[t];
+      const p = prevCtx?.ridgePassDefZ?.[t] ?? 0;
+      blended[t] = c !== undefined ? wCur * c + (1 - wCur) * p : p;
+    }
+    return {
+      season, ridgeOffZ: {}, ridgeDefZ: blended, ridgeRushOffZ: {}, ridgeRushDefZ: {},
+      ridgePassOffZ: {}, ridgePassDefZ: blended, avgOppDefZ: {}, advByTeam: new Map()
+    };
+  };
+
   for (const s of [2022, 2023, 2024, 2025, 2026]) {
     const retRows = readP3(`returning-${s}.json`);
+    const offCoachVotByTeam = offCoachVotMapBySeason.get(s);
     const engPre = computePlayerRatingsThroughWeek({
       season: s, throughWeek: 0, roster: rostersBySeason[s], priorRosters: rostersBySeason,
       recruits: allRecruits, weeklyBySeason, teamSeasonStats: allTeamStats,
-      teamConferences: confBySeason, seasonContexts, returningProd: retRows, fbsTeams: fbsSet
+      teamConferences: confBySeason, seasonContexts, returningProd: retRows, fbsTeams: fbsSet,
+      offCoachVotByTeam
     });
     engPreBySeason.set(s, engPre);
 
@@ -585,11 +648,12 @@ async function main() {
       preMap.set(`${pl.team}|${pl.position}|${normName(pl.playerName)}`, pl.rating);
     }
 
+    const qbCurCtx = buildQbPassDefContext(s, 99, seasonContexts[s - 1]);
     const engCur = computePlayerRatingsThroughWeek({
       season: s, throughWeek: 99, roster: rostersBySeason[s], priorRosters: rostersBySeason,
       recruits: allRecruits, weeklyBySeason, teamSeasonStats: allTeamStats,
       teamConferences: confBySeason, seasonContexts, returningProd: retRows,
-      preseasonLookup: preMap, fbsTeams: fbsSet
+      preseasonLookup: preMap, fbsTeams: fbsSet, offCoachVotByTeam, qbCurrentSeasonContext: qbCurCtx
     });
     engCurBySeason.set(s, engCur);
 
@@ -704,7 +768,7 @@ async function main() {
   const backtestEvalRecords: Array<{
     season: number; week: number; weekLabel: string; pickResult: string; marginError: number;
     predMargin: number; actualMargin: number; hasVegas: boolean; vegasDiff: number | null;
-    absVegasDiff: number | null; vegasResult: string;
+    absVegasDiff: number | null; vegasResult: string; clvOutcome?: string | null; clvPts?: number | null;
   }> = [];
 
   for (const season of [2022, 2023, 2024, 2025, 2026]) {
@@ -734,7 +798,9 @@ async function main() {
         : computePlayerRatingsThroughWeek({
             season, throughWeek: throughWk, roster: rostersBySeason[season], priorRosters: rostersBySeason,
             recruits: allRecruits, weeklyBySeason, teamSeasonStats: allTeamStats,
-            teamConferences: confBySeason, seasonContexts, returningProd: retRows, fbsTeams: fbsSet
+            teamConferences: confBySeason, seasonContexts, returningProd: retRows, fbsTeams: fbsSet,
+            offCoachVotByTeam: offCoachVotMapBySeason.get(season),
+            qbCurrentSeasonContext: buildQbPassDefContext(season, throughWk, seasonContexts[season - 1])
           });
       engByWk.set(wk, engWk);
 
@@ -878,12 +944,15 @@ async function main() {
           week_label: weekLabel, ml_home_margin: round4(ml.mlHomeMarginRaw),
           ml_win_prob_home: round4(ml.mlWinProbHome), synced_at: nowIso
         });
+        const clvObj = vOpen != null && vSpread != null ? computeGameClv(vOpen, vSpread, ml.mlHomeMarginRaw) : null;
         backtestEvalRecords.push({
           season, week: wk, weekLabel, pickResult, marginError: marginErr,
           predMargin: ml.mlHomeMarginRaw, actualMargin,
           hasVegas: vSpread !== null, vegasDiff: modelVegasDiff,
           absVegasDiff: modelVegasDiff !== null ? Math.abs(modelVegasDiff) : null,
-          vegasResult: vGrade.result || ''
+          vegasResult: vGrade.result || '',
+          clvOutcome: clvObj?.outcome ?? null,
+          clvPts: clvObj?.clvPoints ?? null
         });
         if (season === 2026) {
           predRows.push({
@@ -959,6 +1028,10 @@ async function main() {
   reportSlice('2022–2025 Weekly v4', backtestEvalRecords.filter((r) => r.season <= 2025));
   reportSlice('2026 OOS Weekly v4', backtestEvalRecords.filter((r) => r.season === 2026));
   reportSlice('2026 OOS Wks 1–4', backtestEvalRecords.filter((r) => r.season === 2026 && r.week <= 4));
+  const clv26 = backtestEvalRecords.filter(r => r.season === 2026 && r.clvOutcome && r.clvOutcome !== 'PUSH');
+  const clvBeats = clv26.filter(r => r.clvOutcome === 'BEAT').length;
+  const clvAvg = clv26.length ? clv26.reduce((s, r) => s + (r.clvPts ?? 0), 0) / clv26.length : 0;
+  console.log(`2026 OOS CLV (${qbCtxMode})         | n=${clv26.length} beat=${((100 * clvBeats) / Math.max(1, clv26.length)).toFixed(1)}% avg=${clvAvg >= 0 ? '+' : ''}${clvAvg.toFixed(2)} pts`);
   console.log('Locked Phase 6 ref: 2022–2025 MAE=12.72 (LOSO 12.85) | 2026 Full MAE=12.28 | 2026 W1–4 MAE=11.75');
 
   if (dryRun) {

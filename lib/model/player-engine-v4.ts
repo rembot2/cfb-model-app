@@ -136,6 +136,8 @@ export type V4PlayerDepthRecord = {
   effWorkloadGp?: number;
   rbRushBaseZ?: number;
   rbExplRateZ?: number;
+  rbExplPgZ?: number;
+  rbWorkValBonusZ?: number;
   rbRecBonusZ?: number;
   rbRetBonusZ?: number;
   rbYouthAdjZ?: number;
@@ -196,6 +198,10 @@ export type V4PlayerEngineInputs = {
   enableRbV46?: boolean;
   /** v4.6: rbOnlyRelYpc mode ('drop' default or 'floor0'; swept strictly on 2022–2025). */
   rbRelYpcMode?: 'drop' | 'floor0';
+  /** v4.6b: enable total-value workhorse balance, tighter LTD_GP, multi-year rec stickiness, actual passOff Ridge cast. */
+  enableRbV46b?: boolean;
+  /** v4.6c: enable decoupled workhorse bonus, breakaway 20+ weighting, retained receiving floor, and opp-weighted RB efficiency. */
+  enableRbV46c?: boolean;
 };
 
 export type V4PlayerEngineResult = {
@@ -624,10 +630,12 @@ type SeasonScoredStat = {
   defPd: number;
   defTot: number;
   opponents?: string[];
-  // v4.5 / v4.6 RB fields
+  // v4.5 / v4.6 / v4.6b RB fields
   effWorkloadGp?: number;
   rbRushBaseZ?: number;
   rbExplRateZ?: number;
+  rbExplPgZ?: number;
+  rbWorkValBonusZ?: number;
   rbRecBonusZ?: number;
   rbRetBonusZ?: number;
   curRec?: number;
@@ -796,6 +804,8 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
   const v44Enabled = Boolean(inputs.nonQbCurrentSeasonContext || inputs.nonQbOppAdjAlpha);
   const rbV45Enabled = Boolean(inputs.enableRbV45);
   const rbV46Enabled = Boolean(inputs.enableRbV46);
+  const rbV46bEnabled = Boolean(inputs.enableRbV46b);
+  const rbV46cEnabled = Boolean(inputs.enableRbV46c);
   const rbRelYpcMode = inputs.rbRelYpcMode ?? 'drop';
   const activeSeasons: number[] = [];
   for (let s = minSeason; s <= maxPrior; s++) activeSeasons.push(s);
@@ -806,6 +816,9 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
   const qbAggsBySeason = new Map<number, AggSeasonPlayer[]>();
   // v4.5: per-game touches & FBS flag strictly for fractional workload_gp calculation (RB only)
   const rbGameTouchesBySeason = new Map<number, Map<string, Map<number, { touches: number; isFbs: boolean }>>>();
+  // v4.6c: opponent-weighted rushing efficiency accumulator (RB only; combined with fcsWeight)
+  type RbOppEff = { ppa_rush_sum: number; ppa_rush_w: number; ngt_rush_plays: number; ngt_rush_succ: number; expl_pts: number; rush_car_w: number };
+  const rbOppEffBySeason = new Map<number, Map<string, RbOppEff>>();
   const teamGamesBySeason = new Map<number, Map<string, number>>();
   const teamPassYdsBySeason = new Map<number, Map<string, number>>();
   const teamPassAttBySeason = new Map<number, Map<string, number>>();
@@ -831,6 +844,8 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
     const tRc = new Map<string, number>();
     const tRy = new Map<string, number>();
     const rbGT = new Map<string, Map<number, { touches: number; isFbs: boolean }>>();
+    const rbOE = new Map<string, RbOppEff>();
+    const rbCtxS = s === targetSeason ? (inputs.nonQbCurrentSeasonContext ?? currentSeasonContext ?? prevCtx) : seasonContexts[s];
 
     for (const r of filtered) {
       if (!tGames.has(r.team)) tGames.set(r.team, new Set());
@@ -864,6 +879,33 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
         const gm = rbGT.get(gKey)!;
         const prevG = gm.get(r.game_id) || { touches: 0, isFbs: isFbsOpp };
         gm.set(r.game_id, { touches: prevG.touches + r.rush_car + r.rec, isFbs: isFbsOpp });
+        if (rbV46cEnabled && r.rush_car > 0) {
+          // v4.6c: FCS-discounted breakaway + efficiency accumulator (gameOppW removed: oppRD already applied linearly to PPA/succ)
+          const ew = qw;
+          let oe = rbOE.get(gKey);
+          if (!oe) {
+            oe = { ppa_rush_sum: 0, ppa_rush_w: 0, ngt_rush_plays: 0, ngt_rush_succ: 0, expl_pts: 0, rush_car_w: 0 };
+            rbOE.set(gKey, oe);
+          }
+          const rW = r.rush_car * ew;
+          oe.rush_car_w += rW;
+          oe.ngt_rush_plays += r.ngt_rush_plays * ew;
+          oe.ngt_rush_succ += r.ngt_rush_succ * ew;
+          oe.expl_pts += (r.pbp_expl_rush_10 + 1.0 * r.pbp_expl_rush_20) * ew;
+          if (r.ppa_rush != null && Math.abs(r.ppa_rush) <= 2.5) {
+            const rushPpaOk = r.pass_att > 0 || r.ngt_rush_plays === 0 || r.ngt_rush_plays >= 0.35 * r.rush_car;
+            if (rushPpaOk) {
+              oe.ppa_rush_sum += r.ppa_rush * rW;
+              oe.ppa_rush_w += rW;
+            } else if (r.pbp_off_plays_ngt >= Math.max(3, 0.35 * r.rush_car)) {
+              oe.ppa_rush_sum += clamp(r.pbp_off_epa_ngt / r.pbp_off_plays_ngt, -1.8, 1.8) * rW;
+              oe.ppa_rush_w += rW;
+            }
+          } else if (r.pass_att === 0 && r.pbp_off_plays_ngt >= Math.max(3, 0.35 * r.rush_car)) {
+            oe.ppa_rush_sum += clamp(r.pbp_off_epa_ngt / r.pbp_off_plays_ngt, -1.8, 1.8) * rW;
+            oe.ppa_rush_w += rW;
+          }
+        }
       }
       let qAgg = (idClean && qbMapById.get(`${r.team}|${idClean}`)) || (nk && qbMapByName.get(`${r.team}|${nk}`)) || undefined;
       if (!qAgg) {
@@ -882,6 +924,7 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
     aggsBySeason.set(s, [...map.values()]);
     qbAggsBySeason.set(s, [...qbMap.values()]);
     rbGameTouchesBySeason.set(s, rbGT);
+    rbOppEffBySeason.set(s, rbOE);
     const tgCount = new Map<string, number>();
     for (const [t, set] of tGames.entries()) tgCount.set(t, set.size);
     teamGamesBySeason.set(s, tgCount);
@@ -1157,6 +1200,7 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
       } else {
         // v4.5 RB-only team rushing totals (explicitly excludes QB scrambles & WR sweeps!)
         const rbGTSeason = rbGameTouchesBySeason.get(s);
+        const rbOESeason = rbOppEffBySeason.get(s);
         const rbOnlyCars = new Map<string, number>();
         const rbOnlyYds = new Map<string, number>();
         let poolExplNum = 0;
@@ -1166,8 +1210,15 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
           rbOnlyCars.set(a.team, (rbOnlyCars.get(a.team) || 0) + a.rush_car);
           rbOnlyYds.set(a.team, (rbOnlyYds.get(a.team) || 0) + a.rush_yds);
           if (qual.includes(x) && a.rush_car > 0) {
-            poolExplNum += a.pbp_expl_rush_10 + 0.5 * a.pbp_expl_rush_20;
-            poolExplDen += a.rush_car;
+            if (rbV46cEnabled) {
+              const gKey = x.agg.cfbd_id ? `${x.agg.team}|id:${x.agg.cfbd_id}` : `${x.agg.team}|n:${normName(x.agg.name)}`;
+              const oe = rbOESeason?.get(gKey);
+              poolExplNum += oe ? oe.expl_pts : (a.pbp_expl_rush_10 + 1.0 * a.pbp_expl_rush_20);
+              poolExplDen += oe ? oe.rush_car_w : a.rush_car;
+            } else {
+              poolExplNum += a.pbp_expl_rush_10 + 0.5 * a.pbp_expl_rush_20;
+              poolExplDen += a.rush_car;
+            }
           }
         }
         const priorExplRate = poolExplDen > 0 ? poolExplNum / poolExplDen : 0.14;
@@ -1204,17 +1255,30 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
           const optDamp = teamRushShare > 0.72
             ? 1 - clamp((teamRushShare - 0.72) / 0.25, 0, 1) * 0.18
             : 1.0;
-          // Mildly concave opponent-adjusted rushing yds/workload_gp (x^0.80)
+          // Mildly concave opponent-adjusted rushing yds/workload_gp (v4.6b: x^0.88 for historic workhorse separation!)
           const rawAdjRushYpg = Math.max(0, (a.rush_yds / effWgp) + 15 * rbMult * oppRush) * optDamp;
-          const concaveRushYpg = Math.pow(rawAdjRushYpg, 0.80);
-          // Corrupted-PPA-guarded rush PPA + non-garbage-time success rate
-          const rushPpa = (a.ppa_rush_w > 0 ? a.ppa_rush_sum / a.ppa_rush_w : 0) + 0.16 * rbMult * oppRush;
-          const rawSucc = a.ngt_rush_plays > 0 ? a.ngt_rush_succ / a.ngt_rush_plays : 0.42;
-          const succCov = clamp(a.ngt_rush_plays / Math.max(1, a.rush_car * 0.60), 0, 1);
+          const concaveRushYpg = Math.pow(rawAdjRushYpg, rbV46bEnabled ? 0.88 : 0.80);
+          // Corrupted-PPA-guarded rush PPA + non-garbage-time success rate (v4.6c: opponent-weighted FBS games)
+          const gKeyOe = x.agg.cfbd_id ? `${x.agg.team}|id:${x.agg.cfbd_id}` : `${x.agg.team}|n:${normName(x.agg.name)}`;
+          const oe = rbV46cEnabled ? rbOESeason?.get(gKeyOe) : undefined;
+          const rushPpa = oe && oe.ppa_rush_w > 0
+            ? (oe.ppa_rush_sum / oe.ppa_rush_w) + 0.16 * rbMult * oppRush
+            : (a.ppa_rush_w > 0 ? a.ppa_rush_sum / a.ppa_rush_w : 0) + 0.16 * rbMult * oppRush;
+          const rawSucc = oe && oe.ngt_rush_plays > 0
+            ? oe.ngt_rush_succ / oe.ngt_rush_plays
+            : (a.ngt_rush_plays > 0 ? a.ngt_rush_succ / a.ngt_rush_plays : 0.42);
+          const succCov = oe && oe.rush_car_w > 0
+            ? clamp(oe.ngt_rush_plays / Math.max(1, oe.rush_car_w * 0.60), 0, 1)
+            : clamp(a.ngt_rush_plays / Math.max(1, a.rush_car * 0.60), 0, 1);
           const ngtSucc = 0.42 + (rawSucc - 0.42) * succCov + 0.05 * rbMult * oppRush;
-          const explPg = (a.pbp_expl_rush_10 + 1.5 * a.pbp_expl_rush_20) / effWgp;
-          // v4.6: Bayesian-shrunk explosive run RATE per carry (stops penalizing committee backs!)
-          const explRate = (a.pbp_expl_rush_10 + 0.5 * a.pbp_expl_rush_20 + priorExplRate * 35) / (a.rush_car + 35);
+          // v4.6c: breakaway weighting using cached expl10 + 1.0*expl20 (v4_weekly lacks expl40/rush_long)
+          const explPg = rbV46cEnabled
+            ? (a.pbp_expl_rush_10 + 1.0 * a.pbp_expl_rush_20) / effWgp
+            : (a.pbp_expl_rush_10 + 1.5 * a.pbp_expl_rush_20) / effWgp;
+          // v4.6/v4.6c: Bayesian-shrunk explosive run RATE per carry (opponent-weighted in v4.6c)
+          const explRate = rbV46cEnabled && oe && oe.rush_car_w > 0
+            ? (oe.expl_pts + priorExplRate * 35) / (oe.rush_car_w + 35)
+            : (a.pbp_expl_rush_10 + 0.5 * a.pbp_expl_rush_20 + priorExplRate * 35) / (a.rush_car + 35);
           // Light Bayesian-shrunk rushing TD rate (fumbles omitted: not cached in .cache/cfbd/v4_weekly/)
           const shrunkRushTdRate = (a.rush_td + 1.5) / (a.rush_car + 90) + 0.008 * rbMult * oppRush;
           // RB-only relative YPC (explicitly excludes QB scrambles & WR sweeps!)
@@ -1238,14 +1302,15 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
         };
         const cMap = new Map<string, ReturnType<typeof calc>>();
         for (const x of list) cMap.set(getKey(x.agg), calc(x));
-        const ryG = zFromPool(list, base, getItemKey, x => cMap.get(getKey(x.agg))!.concaveRushYpg);
+        const softOutlier = (z: number) => z <= 2.2 ? Math.max(-3.5, z) : Math.min(3.5, 2.2 + 1.3 * Math.tanh((z - 2.2) / 1.5));
+        const maxZ46b = rbV46bEnabled ? 3.8 : 3.2;
+        const ryG = zFromPool(list, base, getItemKey, x => cMap.get(getKey(x.agg))!.concaveRushYpg, maxZ46b);
         const rpZ = zFromPool(list, base, getItemKey, x => cMap.get(getKey(x.agg))!.rushPpa);
         const nsZ = zFromPool(list, base, getItemKey, x => cMap.get(getKey(x.agg))!.ngtSucc);
-        const exZ = zFromPool(list, base, getItemKey, x => {
-          const c = cMap.get(getKey(x.agg))!;
-          return rbV46Enabled ? c.explRate : c.explPg;
-        });
-        const tdZ = zFromPool(list, base, getItemKey, x => cMap.get(getKey(x.agg))!.shrunkRushTdRate);
+        const exRateZ = zFromPool(list, base, getItemKey, x => cMap.get(getKey(x.agg))!.explRate);
+        const exPgZ = zFromPool(list, base, getItemKey, x => cMap.get(getKey(x.agg))!.explPg, maxZ46b);
+        const exZ = rbV46Enabled && !rbV46bEnabled ? exRateZ : exPgZ;
+        const tdZ = zFromPool(list, base, getItemKey, x => cMap.get(getKey(x.agg))!.shrunkRushTdRate, maxZ46b);
         const rYpcZ = zFromPool(list, base, getItemKey, x => cMap.get(getKey(x.agg))!.rbOnlyRelYpc);
         const recYZ = zFromPool(list, base, getItemKey, x => cMap.get(getKey(x.agg))!.recYpg);
         const recTdZ = zFromPool(list, base, getItemKey, x => cMap.get(getKey(x.agg))!.recTdPg);
@@ -1255,8 +1320,31 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
         for (const x of list) {
           const k = getKey(x.agg);
           const c = cMap.get(k)!;
+          // v4.6b/v4.6c: Efficiency-gated workhorse bonus (v4.6c decouples from linear oppRD double-tax!)
+          const rpVal = rpZ.get(k) ?? 0;
+          let workValBonusZ = 0;
+          if (rbV46cEnabled) {
+            const carriesPerWgp = c.wRushCar / c.effWgp;
+            const teamRbCarryShare = c.wRushCar / Math.max(1, rbOnlyCars.get(x.agg.team) || 0);
+            const effGate = clamp((rpVal + 0.25) / 0.85, 0, 1);
+            const loadScore = clamp((carriesPerWgp - 11.5) / 14.0, 0, 1.35) * (0.70 + 0.30 * clamp(teamRbCarryShare / 0.65, 0, 1.2));
+            workValBonusZ = clamp(0.26 * effGate * loadScore, 0, 0.32);
+          } else if (rbV46bEnabled) {
+            workValBonusZ = clamp(0.085 * Math.max(0, rpVal + 0.25) * Math.max(0, Math.sqrt(c.wRushCar / c.effWgp) - 3.0), 0, 0.30);
+          }
           // 100% pure rushing base (bell-cows never lose grade for not catching checkdowns!)
-          const rushBaseProd = rbV46Enabled
+          const rushBaseProd = rbV46bEnabled
+            ? clamp(
+                0.26 * rpVal +
+                0.22 * (nsZ.get(k) ?? 0) +
+                0.10 * clamp(exRateZ.get(k) ?? 0, -1.5, 2.0) +
+                0.10 * softOutlier(exPgZ.get(k) ?? 0) +
+                0.20 * softOutlier(ryG.get(k) ?? 0) +
+                0.12 * softOutlier(tdZ.get(k) ?? 0) +
+                workValBonusZ,
+                -3.0, 3.6
+              )
+            : rbV46Enabled
             ? (rbRelYpcMode === 'drop'
                 ? clamp(
                     0.26 * (rpZ.get(k) ?? 0) +
@@ -1292,14 +1380,15 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
             ? (c.recCount * rawRecZ) / (c.recCount + 12)
             : (c.recCount * rawRecZ) / (c.recCount + 18);
           const recBonusZ = clamp(Math.max(0, (rbV46Enabled ? 0.28 : 0.22) * shrunkRecZ), 0, 0.25);
-          const prodZ = clamp(rushBaseProd + recBonusZ + c.retBonus, -3.0, 3.4);
+          const prodZ = clamp(rushBaseProd + recBonusZ + c.retBonus, -3.0, rbV46bEnabled ? 3.8 : 3.4);
 
           pushScored({
             season: s, team: x.agg.team, cfbd_id: x.agg.cfbd_id, name: x.agg.name,
             pos: 'RB', subPos: null, gp: x.agg.gp, vol: x.vol, estSnapsPg: x.snapsPg,
             prodZ, passAtt: 0, passProdZ: 0,
             rushAtt: x.agg.rush_car, wRushCar: c.wRushCar, rushProdZ: rushBaseProd,
-            effWorkloadGp: c.effWgp, rbRushBaseZ: rushBaseProd, rbExplRateZ: exZ.get(k) ?? 0,
+            effWorkloadGp: c.effWgp, rbRushBaseZ: rushBaseProd,
+            rbExplRateZ: exRateZ.get(k) ?? 0, rbExplPgZ: exPgZ.get(k) ?? 0, rbWorkValBonusZ: workValBonusZ,
             rbRecBonusZ: recBonusZ, rbRetBonusZ: c.retBonus,
             curRec: x.agg.rec, teamGames: x.tg, defPd: 0, defTot: 0, opponents: c.fbsOpps
           });
@@ -1534,6 +1623,8 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
     effWorkloadGp?: number;
     rbRushBaseZ?: number;
     rbExplRateZ?: number;
+    rbExplPgZ?: number;
+    rbWorkValBonusZ?: number;
     rbRecBonusZ?: number;
     rbRetBonusZ?: number;
     rbYouthAdjZ?: number;
@@ -1598,7 +1689,8 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
 
       // Skill & Defense: blend strictly point-in-time history across [S-3 .. S]
       let wVol = 0, wProd = 0, wPassAtt = 0, wPassProd = 0, wRushBonusSum = 0, wRushAtt = 0, wRushProd = 0;
-      let wRbRushCar = 0, wRbRushProd = 0, wRbExplSum = 0, wRbRecBonusSum = 0, wRbRetBonusSum = 0;
+      let wRbRushCar = 0, wRbRushProd = 0, wRbExplSum = 0, wRbExplPgSum = 0, wRbWorkValSum = 0, wRbRecBonusSum = 0, wRbRecW = 0, wRbRetBonusSum = 0;
+      let priorYearRbRecBonus = 0;
       let curRushCar = 0, curWRushCar = 0, curRec = 0, priorRushCar = 0, priorSeasonRushCar = 0, curEffWgp = 0;
       let priorOnlyRushW = 0, priorOnlyRushProd = 0;
       let curGp = 0, curSnapsPg = 0, prevSnapsPg = 0, prevGp = 0, prevProd = 0, prevStarter = false;
@@ -1632,7 +1724,21 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
             wRbRushCar += wC;
             wRbRushProd += ((h.rbRushBaseZ ?? h.rushProdZ) - tPenalty) * wC;
             wRbExplSum += (h.rbExplRateZ ?? 0) * wC;
-            wRbRecBonusSum += clamp(h.rbRecBonusZ ?? 0, 0, 0.25) * wC;
+            wRbExplPgSum += (h.rbExplPgZ ?? 0) * wC;
+            wRbWorkValSum += (h.rbWorkValBonusZ ?? 0) * wC;
+            if (rbV46bEnabled) {
+              // v4.6b: multi-year receiving skill stickiness weighted by decay (not drowned out by heavy carry load!)
+              if (effCar >= 25 || (h.curRec ?? 0) > 0) {
+                const rwRec = rw * roleSchoolDisc;
+                wRbRecBonusSum += clamp(h.rbRecBonusZ ?? 0, 0, 0.25) * rwRec;
+                wRbRecW += rwRec;
+              }
+              if (lag === 1) {
+                priorYearRbRecBonus = Math.max(priorYearRbRecBonus, clamp(h.rbRecBonusZ ?? 0, 0, 0.25));
+              }
+            } else {
+              wRbRecBonusSum += clamp(h.rbRecBonusZ ?? 0, 0, 0.25) * wC;
+            }
             wRbRetBonusSum += clamp(h.rbRetBonusZ ?? 0, 0, 0.08) * wC;
             if (h.season === targetSeason) {
               curRushCar += h.rushAtt;
@@ -1723,6 +1829,14 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
               (curGp >= 6 && curSnapsPg >= 28 && curPassAtt >= 100 && nonSackPassZ > 0.25)
             )
           )
+        : (pos === 'RB' && rbV46bEnabled)
+          ? (
+              // v4.6b: close standalone preseason_rating >= 82 blue-chip loophole (require featured starter touches!)
+              throughWeek > 0 && tG >= 4 &&
+              rbEffWgpCheck < 0.72 * tG &&
+              ((curRushCar + curRec) / Math.max(0.5, rbEffWgpCheck)) >= 10 &&
+              (priorSeasonRushCar >= 120 || (rbEffWgpCheck >= 5 && ((curRushCar + curRec) / Math.max(0.5, rbEffWgpCheck)) >= 11))
+            )
         : (pos === 'RB' && rbV45Enabled)
           ? (
               throughWeek > 0 && tG >= 4 && rbEffWgpCheck < 0.72 * tG && (
@@ -1787,7 +1901,17 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
           ? 0.55 * (priorOnlyRushProd / priorOnlyRushW) + 0.45 * priorZ
           : priorZ;
         const rBase = wRbRushCar > 0 ? (wRbRushProd + kRb * anchorZ) / (wRbRushCar + kRb) : anchorZ;
-        const rRec = wRbRushCar > 0 ? clamp(wRbRecBonusSum / wRbRushCar, 0, 0.25) : 0;
+        let rRec = rbV46bEnabled
+          ? (wRbRecW > 0 ? clamp(wRbRecBonusSum / wRbRecW, 0, 0.25) : 0)
+          : (wRbRushCar > 0 ? clamp(wRbRecBonusSum / wRbRushCar, 0, 0.25) : 0);
+        if (rbV46cEnabled && priorYearRbRecBonus > 0) {
+          // v4.6c: retain proven S-1 receiving skill when current-season workload surges into bell-cow territory
+          const curCarPerWgp = curEffWgp > 0 ? curWRushCar / curEffWgp : 0;
+          if (curCarPerWgp >= 17 || curWRushCar >= 220) {
+            const workloadRetentionFactor = clamp((curCarPerWgp - 15) / 8, 0, 1);
+            rRec = clamp(Math.max(rRec, 0.70 * priorYearRbRecBonus * workloadRetentionFactor), 0, 0.25);
+          }
+        }
         const rRet = wRbRushCar > 0 ? clamp(wRbRetBonusSum / wRbRushCar, 0, 0.08) : 0;
         // Guarded Youth / Breakout-Age Credit (strictly career_carries >= 120 & rushBaseZ > -0.25; 0.0 for low-carry backs!)
         const careerRushCar = curRushCar + priorRushCar;
@@ -1841,6 +1965,8 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
         effWorkloadGp: pos === 'RB' ? round2(curEffWgp > 0 ? curEffWgp : curGp) : undefined,
         rbRushBaseZ,
         rbExplRateZ: pos === 'RB' && rbV45Enabled && wRbRushCar > 0 ? round3(wRbExplSum / wRbRushCar) : undefined,
+        rbExplPgZ: pos === 'RB' && rbV46bEnabled && wRbRushCar > 0 ? round3(wRbExplPgSum / wRbRushCar) : undefined,
+        rbWorkValBonusZ: pos === 'RB' && rbV46bEnabled && wRbRushCar > 0 ? round3(wRbWorkValSum / wRbRushCar) : undefined,
         rbRecBonusZ, rbRetBonusZ, rbYouthAdjZ,
         curOpponents, priorOpponents
       });
@@ -2006,7 +2132,11 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
     if (rbV45Enabled) {
       const prePassZ = 0.50 * (stdUnitPrior.QB[t] ?? 0) + 0.35 * (stdUnitPrior.WR[t] ?? 0) + 0.15 * (stdUnitPrior.TE[t] ?? 0);
       const curPassZ = 0.50 * (stdRosterUnitPre.QB[t] ?? 0) + 0.35 * (stdRosterUnitPre.WR[t] ?? 0) + 0.15 * (stdRosterUnitPre.TE[t] ?? 0);
-      const teamPassOffZ = throughWeek === 0 ? prePassZ : clamp(0.70 * prePassZ + 0.30 * curPassZ, -2.5, 2.5);
+      const curPassRidge = inputs.nonQbCurrentSeasonContext?.ridgePassOffZ?.[t];
+      // v4.6b: blend actual point-in-time smooth6 ridge_pass_off_z into passing-threat stacked-box cast
+      const teamPassOffZ = (rbV46bEnabled && throughWeek > 0 && curPassRidge !== undefined)
+        ? clamp((throughWeek >= 99 ? 1.0 : clamp((throughWeek - 3) / 7, 0, 1)) * curPassRidge + (1 - (throughWeek >= 99 ? 1.0 : clamp((throughWeek - 3) / 7, 0, 1))) * prePassZ, -2.5, 2.5)
+        : (throughWeek === 0 ? prePassZ : clamp(0.70 * prePassZ + 0.30 * curPassZ, -2.5, 2.5));
       const ownRunCastZ = rbV46Enabled
         ? (hasCoachVot
             ? clamp(0.55 * ownOlZ + 0.25 * teamPassOffZ + 0.20 * teamCoachVotZ, -2.5, 2.5)
@@ -2224,6 +2354,8 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
           effWorkloadGp: pl.effWorkloadGp,
           rbRushBaseZ: pl.rbRushBaseZ,
           rbExplRateZ: pl.rbExplRateZ,
+          rbExplPgZ: pl.rbExplPgZ,
+          rbWorkValBonusZ: pl.rbWorkValBonusZ,
           rbRecBonusZ: pl.rbRecBonusZ,
           rbRetBonusZ: pl.rbRetBonusZ,
           rbYouthAdjZ: pl.rbYouthAdjZ,
@@ -2258,7 +2390,8 @@ function zFromPool<T>(
   all: T[],
   pool: T[],
   keyFn: (x: T) => string,
-  valFn: (x: T) => number
+  valFn: (x: T) => number,
+  maxClamp = 3.2
 ): Map<string, number> {
   const baseVals = pool.map(valFn).filter(Number.isFinite);
   const m = mean(baseVals);
@@ -2266,7 +2399,7 @@ function zFromPool<T>(
   const out = new Map<string, number>();
   for (const x of all) {
     const v = valFn(x);
-    out.set(keyFn(x), Number.isFinite(v) ? clamp((v - m) / s, -3.2, 3.2) : 0);
+    out.set(keyFn(x), Number.isFinite(v) ? clamp((v - m) / s, -3.2, maxClamp) : 0);
   }
   return out;
 }

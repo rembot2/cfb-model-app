@@ -202,6 +202,21 @@ export type V4PlayerEngineInputs = {
   enableRbV46b?: boolean;
   /** v4.6c: enable decoupled workhorse bonus, breakaway 20+ weighting, retained receiving floor, and opp-weighted RB efficiency. */
   enableRbV46c?: boolean;
+  /** v4.7: enable QB transfer-breakout, walk-on reset, fractional workload GP, volume ramp, & dual-threat calibration. */
+  enableQbV47?: boolean;
+  /** v4.7: former-school attempt-weight discount for prior QB passing seasons (default 0.48). */
+  qbV47DiffSchoolDisc?: number;
+  /** v4.7: max decayed prior attempt weight as multiple of curFbsPassAtt once curFbsPassAtt >= 300 (default 0.40). */
+  qbV47BreakoutTaper?: number;
+  /** v4.7: dual-threat rushing bonus weight & ceiling (default w=0.30, cap=0.42). */
+  qbV47RushWeight?: number;
+  qbV47RushCap?: number;
+  /** v4.7: optional QB pure passing base weights override (must sum to 1.0). */
+  qbV47PassWeights?: { ppa: number; succ: number; ypa: number; comp: number; ypg: number; intAvoid: number; passTd: number };
+  /** v4.7: optional prior-shrinkage constant for QB passBaseZ (default 165; swept strictly on 2022-2025). */
+  qbV47KPrior?: number;
+  /** v4.7: optional frozen v4.6c teamPassOffZ map so RB ownRunCastZ shows 0.000000 drift when QB priors/ratings change. */
+  rbTeamPassOffOverride?: Record<string, number>;
 };
 
 export type V4PlayerEngineResult = {
@@ -215,6 +230,8 @@ export type V4PlayerEngineResult = {
   qbOffTalentByTeam?: Record<string, number>;
   /** v4.5: exported per-team overallRosterTalentZ used in Step 7b (for exact 0.00 QB drift when RB priors change). */
   qbOverallRosterTalentByTeam?: Record<string, number>;
+  /** v4.7: exported per-team teamPassOffZ used in RB ownRunCastZ (for exact 0.000000 non-QB drift). */
+  rbTeamPassOffByTeam?: Record<string, number>;
 };
 
 const ALL_GROUPS: EnginePositionGroup[] = ['QB', 'RB', 'WR', 'TE', 'OL', 'DL', 'LB', 'CB', 'S'];
@@ -806,6 +823,13 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
   const rbV46Enabled = Boolean(inputs.enableRbV46);
   const rbV46bEnabled = Boolean(inputs.enableRbV46b);
   const rbV46cEnabled = Boolean(inputs.enableRbV46c);
+  const qbV47Enabled = Boolean(inputs.enableQbV47);
+  const qbV47DiffSchoolDisc = inputs.qbV47DiffSchoolDisc ?? 0.45;
+  const qbV47BreakoutTaper = inputs.qbV47BreakoutTaper ?? 0.25;
+  const qbV47RushWeight = inputs.qbV47RushWeight ?? 0.30;
+  const qbV47RushCap = inputs.qbV47RushCap ?? 0.42;
+  const qbV47PassW = inputs.qbV47PassWeights ?? { ppa: 0.30, succ: 0.18, ypa: 0.14, comp: 0.06, ypg: 0.12, intAvoid: 0.10, passTd: 0.10 };
+  const qbV47KPrior = inputs.qbV47KPrior ?? 100;
   const rbRelYpcMode = inputs.rbRelYpcMode ?? 'drop';
   const activeSeasons: number[] = [];
   for (let s = minSeason; s <= maxPrior; s++) activeSeasons.push(s);
@@ -814,6 +838,8 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
   const fcsWeight = inputs.fcsGameWeight ?? 0.20;
   const aggsBySeason = new Map<number, AggSeasonPlayer[]>();
   const qbAggsBySeason = new Map<number, AggSeasonPlayer[]>();
+  // v4.7: per-game dropbacks (pass_att + rush_car) & FBS flag strictly for QB fractional effWorkloadGp
+  const qbGameDropbacksBySeason = new Map<number, Map<string, Map<number, { dropbacks: number; isFbs: boolean }>>>();
   // v4.5: per-game touches & FBS flag strictly for fractional workload_gp calculation (RB only)
   const rbGameTouchesBySeason = new Map<number, Map<string, Map<number, { touches: number; isFbs: boolean }>>>();
   // v4.6c: opponent-weighted rushing efficiency accumulator (RB only; combined with fcsWeight)
@@ -844,6 +870,7 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
     const tRc = new Map<string, number>();
     const tRy = new Map<string, number>();
     const rbGT = new Map<string, Map<number, { touches: number; isFbs: boolean }>>();
+    const qbGD = new Map<string, Map<number, { dropbacks: number; isFbs: boolean }>>();
     const rbOE = new Map<string, RbOppEff>();
     const rbCtxS = s === targetSeason ? (inputs.nonQbCurrentSeasonContext ?? currentSeasonContext ?? prevCtx) : seasonContexts[s];
 
@@ -873,6 +900,13 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
       // v4.3: QB-only FCS-discounted accumulator (never modifies non-QB positions!)
       const isFbsOpp = fbsForSeason.size === 0 || fbsForSeason.has(r.opponent);
       const qw = isFbsOpp ? 1.0 : fcsWeight;
+      if (qbV47Enabled && (r.pass_att > 0 || r.rush_car > 0)) {
+        const gKey = idClean ? `${r.team}|id:${idClean}` : `${r.team}|n:${nk}`;
+        if (!qbGD.has(gKey)) qbGD.set(gKey, new Map());
+        const gm = qbGD.get(gKey)!;
+        const prevG = gm.get(r.game_id) || { dropbacks: 0, isFbs: isFbsOpp };
+        gm.set(r.game_id, { dropbacks: prevG.dropbacks + r.pass_att + r.rush_car, isFbs: isFbsOpp });
+      }
       if (rbV45Enabled && (r.rush_car > 0 || r.rec > 0)) {
         const gKey = idClean ? `${r.team}|id:${idClean}` : `${r.team}|n:${nk}`;
         if (!rbGT.has(gKey)) rbGT.set(gKey, new Map());
@@ -923,6 +957,7 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
 
     aggsBySeason.set(s, [...map.values()]);
     qbAggsBySeason.set(s, [...qbMap.values()]);
+    qbGameDropbacksBySeason.set(s, qbGD);
     rbGameTouchesBySeason.set(s, rbGT);
     rbOppEffBySeason.set(s, rbOE);
     const tgCount = new Map<string, number>();
@@ -1056,6 +1091,26 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
       for (const qa of qbAggsBySeason.get(s) || []) {
         qLookup.set(qa.cfbd_id ? `${qa.team}|id:${qa.cfbd_id}` : `${qa.team}|n:${normName(qa.name)}`, qa);
       }
+      const qbGDSeason = qbGameDropbacksBySeason.get(s);
+      const calcQbWgp = (rawA: AggSeasonPlayer, fallbackEffGp: number) => {
+        if (!qbV47Enabled) return fallbackEffGp;
+        const gKey = rawA.cfbd_id ? `${rawA.team}|id:${rawA.cfbd_id}` : `${rawA.team}|n:${normName(rawA.name)}`;
+        const gm = qbGDSeason?.get(gKey);
+        if (!gm || gm.size === 0) return fallbackEffGp;
+        const rows = [...gm.values()];
+        const sortedD = rows.map(g => g.dropbacks).sort((a, b) => a - b);
+        const p60Dropbacks = sortedD.length >= 3
+          ? sortedD[Math.min(sortedD.length - 1, Math.floor(sortedD.length * 0.60))]
+          : sortedD[sortedD.length - 1];
+        let sum = 0;
+        for (const g of rows) {
+          const frac = rows.length >= 3
+            ? Math.min(1.0, g.dropbacks / Math.max(8, 0.45 * p60Dropbacks))
+            : 1.0;
+          sum += frac * (g.isFbs ? 1.0 : fcsWeight);
+        }
+        return Math.max(0.5, sum);
+      };
 
       const list = byPos.QB.filter(x => x.agg.pass_att >= 8 || x.agg.rush_car >= 6);
       const qual = list.filter(x => x.agg.gp >= (s === targetSeason && throughWeek <= 3 ? 1 : 2) && x.agg.pass_att >= 30);
@@ -1065,10 +1120,11 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
         const rawA = x.agg;
         const k = rawA.cfbd_id ? `${rawA.team}|id:${rawA.cfbd_id}` : `${rawA.team}|n:${normName(rawA.name)}`;
         const a = qLookup.get(k) ?? rawA;
-        // Effective weighted GP (FCS games weighted by fcsWeight)
+        // Effective weighted GP (FCS games weighted by fcsWeight; v4.7 uses fractional dropback credit)
         const fbsOpps = a.opponents.filter(o => fbsForSeason.size === 0 || fbsForSeason.has(o));
         const fcsCount = a.opponents.length - fbsOpps.length;
-        const effGp = Math.max(0.5, fbsOpps.length + fcsCount * fcsWeight);
+        const effGpRaw = Math.max(0.5, fbsOpps.length + fcsCount * fcsWeight);
+        const effGp = calcQbWgp(rawA, effGpRaw);
         const opp = qbOppAdjFor(fbsOpps.length ? fbsOpps : a.opponents);
         const adjRushCar = Math.max(0, a.rush_car - a.pbp_sacks_taken);
         const adjRushYds = a.rush_yds + a.pbp_sacks_taken * 6.5;
@@ -1081,7 +1137,7 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
         const ypa = a.pass_att > 0 ? a.pass_yds / a.pass_att : 0;
         const comp = a.pass_att > 0 ? a.pass_comp / a.pass_att : 0;
         const passYpg = a.pass_yds / effGp;
-        // Bayesian-shrunk turnover avoidance & modest passing TD rate (NO rushing TD double-count!)
+        // Bayesian-shrunk turnover avoidance & passing TD rate (NO rushing TD double-count!)
         const shrunkIntRate = (a.pass_int + 2.0) / (a.pass_att + 75.0);
         const shrunkPassTdRate = (a.pass_td + 2.0) / (a.pass_att + 75.0);
         // Non-sack QB rushing strictly evaluated on EPA, explosives (10+/20+), and yds/G (NO rush TDs!)
@@ -1101,6 +1157,7 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
           adjRushYpg,
           adjRushCar,
           effPassAtt: a.pass_att,
+          effWorkloadGp: effGp,
           fbsOpps
         };
       };
@@ -1118,29 +1175,35 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
       for (const x of list) {
         const k = getKey(x.agg);
         const c = calc(x);
-        // 100% pure passing base (weighted toward stickiest passing efficiency signals)
+        // 100% pure passing base (v4.7 nudges passTd up and trims compPct to reward TD creation over dink-and-dunk)
+        const pw = qbV47Enabled
+          ? qbV47PassW
+          : { ppa: 0.30, succ: 0.18, ypa: 0.14, comp: 0.10, ypg: 0.12, intAvoid: 0.10, passTd: 0.06 };
         const passProdZ = clamp(
-          0.30 * (passPpaZ.get(k) ?? 0) +
-          0.18 * (succZ.get(k) ?? 0) +
-          0.14 * (ypaZ.get(k) ?? 0) +
-          0.10 * (compZ.get(k) ?? 0) +
-          0.12 * (passYpgZ.get(k) ?? 0) +
-          0.10 * (intAvoidZ.get(k) ?? 0) +
-          0.06 * (passTdZ.get(k) ?? 0),
+          pw.ppa * (passPpaZ.get(k) ?? 0) +
+          pw.succ * (succZ.get(k) ?? 0) +
+          pw.ypa * (ypaZ.get(k) ?? 0) +
+          pw.comp * (compZ.get(k) ?? 0) +
+          pw.ypg * (passYpgZ.get(k) ?? 0) +
+          pw.intAvoid * (intAvoidZ.get(k) ?? 0) +
+          pw.passTd * (passTdZ.get(k) ?? 0),
           -3.0, 3.2
         );
         // Non-sack QB rushing vs other QBs (EPA + explosives + yds/G; ZERO rush TDs!), shrunk K_rush = 70
         const rawQbRushZ = 0.40 * (rPpaZ.get(k) ?? 0) + 0.35 * (rExpZ.get(k) ?? 0) + 0.25 * (rYpgZ.get(k) ?? 0);
         const shrunkQbRushZ = (c.adjRushCar * rawQbRushZ) / (c.adjRushCar + 70);
-        // Strictly floored & capped additive rushing bonus [0, +0.30z]
-        const rushProdZ = clamp(Math.max(0, 0.22 * shrunkQbRushZ), 0, 0.30);
-        const prodZ = clamp(passProdZ + rushProdZ, -3.0, 3.4);
+        // Strictly floored & capped additive rushing bonus (v4.3: [0, +0.30z], v4.7: [0, +0.42z])
+        const rWeight = qbV47Enabled ? qbV47RushWeight : 0.22;
+        const rCap = qbV47Enabled ? qbV47RushCap : 0.30;
+        const rushProdZ = clamp(Math.max(0, rWeight * shrunkQbRushZ), 0, rCap);
+        const prodZ = clamp(passProdZ + rushProdZ, -3.0, qbV47Enabled ? 3.55 : 3.4);
 
         pushScored({
           season: s, team: x.agg.team, cfbd_id: x.agg.cfbd_id, name: x.agg.name,
           pos: 'QB', subPos: null, gp: x.agg.gp, vol: x.vol, estSnapsPg: x.snapsPg,
           prodZ, passAtt: c.effPassAtt, passProdZ, nonSackPassZ: passProdZ,
           rushAtt: x.agg.rush_car, adjRushAtt: c.adjRushCar, rushProdZ,
+          effWorkloadGp: qbV47Enabled ? c.effWorkloadGp : undefined,
           teamGames: x.tg, defPd: 0, defTot: 0, opponents: c.fbsOpps.length ? c.fbsOpps : x.agg.opponents
         });
       }
@@ -1694,7 +1757,10 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
       let curRushCar = 0, curWRushCar = 0, curRec = 0, priorRushCar = 0, priorSeasonRushCar = 0, curEffWgp = 0;
       let priorOnlyRushW = 0, priorOnlyRushProd = 0;
       let curGp = 0, curSnapsPg = 0, prevSnapsPg = 0, prevGp = 0, prevProd = 0, prevStarter = false;
-      let curPassAtt = 0, curAdjRushAtt = 0, priorPassAtt = 0, priorSeasonPassAtt = 0;
+      let curPassAtt = 0, curAdjRushAtt = 0, priorPassAtt = 0, priorSeasonPassAtt = 0, curQbEffWgp = 0;
+      let curQbPassProd = 0, curQbRushBonusSum = 0, curQbNonSackZ = 0, curQbNonSackW = 0;
+      let priorDecQbAtt = 0, priorDecQbPassProd = 0, priorDecQbRushBonusW = 0, priorDecQbRushBonusSum = 0;
+      let priorDecQbNonSackZ = 0, priorDecQbNonSackW = 0;
       let priorOnlyPassW = 0, priorOnlyPassProd = 0, wNonSackZ = 0, wNonSackW = 0;
       let curOpponents: string[] = [];
       let priorOpponents: string[] = [];
@@ -1762,25 +1828,46 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
         }
         if (pos === 'QB') {
           if (h.passAtt > 0) {
-            wPassAtt += h.passAtt * rw;
-            wPassProd += (h.passProdZ - tPenalty) * h.passAtt * rw;
-            wRushBonusSum += clamp(h.rushProdZ, 0, 0.30) * h.passAtt * rw;
+            const isDiffSchool = h.season < targetSeason && h.team !== team;
+            const qbSchoolDisc = (qbV47Enabled && isDiffSchool) ? qbV47DiffSchoolDisc : 1.0;
+            const qbRushSchoolDisc = (qbV47Enabled && isDiffSchool) ? 0.50 : 1.0;
+            const rCapLocal = qbV47Enabled ? qbV47RushCap : 0.30;
+            const effPassW = h.passAtt * rw * qbSchoolDisc;
+            const effRushBonusW = h.passAtt * rw * qbRushSchoolDisc;
+            wPassAtt += effPassW;
+            wPassProd += (h.passProdZ - tPenalty) * effPassW;
+            wRushBonusSum += clamp(h.rushProdZ, 0, rCapLocal) * effRushBonusW;
             if (h.season === targetSeason) {
               curPassAtt += h.passAtt;
               curAdjRushAtt += h.adjRushAtt ?? 0;
+              curQbEffWgp = Math.max(curQbEffWgp, h.effWorkloadGp ?? h.gp);
+              curQbPassProd += (h.passProdZ - tPenalty) * h.passAtt;
+              curQbRushBonusSum += clamp(h.rushProdZ, 0, rCapLocal) * h.passAtt;
+              if (h.nonSackPassZ !== undefined) {
+                curQbNonSackZ += h.nonSackPassZ * h.passAtt;
+                curQbNonSackW += h.passAtt;
+              }
               if (h.opponents?.length) curOpponents.push(...h.opponents);
             } else {
               priorPassAtt += h.passAtt;
-              priorOnlyPassW += h.passAtt * rw;
-              priorOnlyPassProd += (h.passProdZ - tPenalty) * h.passAtt * rw;
+              priorDecQbAtt += effPassW;
+              priorDecQbPassProd += (h.passProdZ - tPenalty) * effPassW;
+              priorDecQbRushBonusW += effRushBonusW;
+              priorDecQbRushBonusSum += clamp(h.rushProdZ, 0, rCapLocal) * effRushBonusW;
+              priorOnlyPassW += effPassW;
+              priorOnlyPassProd += (h.passProdZ - tPenalty) * effPassW;
+              if (h.nonSackPassZ !== undefined) {
+                priorDecQbNonSackZ += h.nonSackPassZ * effPassW;
+                priorDecQbNonSackW += effPassW;
+              }
               if (h.season === maxPrior) {
                 priorSeasonPassAtt += h.passAtt;
                 if (h.opponents?.length) priorOpponents.push(...h.opponents);
               }
             }
             if (h.nonSackPassZ !== undefined) {
-              wNonSackZ += h.nonSackPassZ * h.passAtt * rw;
-              wNonSackW += h.passAtt * rw;
+              wNonSackZ += h.nonSackPassZ * effPassW;
+              wNonSackW += effPassW;
             }
           }
           if (h.rushAtt > 0) {
@@ -1800,11 +1887,33 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
         }
       }
 
-      // v4.1/v4.5: Override walk-on HS prior for QBs (>=150 prior pass_att) and RBs (>=150 prior carries)!
+      // v4.7: Full-season breakout taper — once QB logs >= 300 cur FBS-weighted pass att, cap prior decayed weight <= 0.40 * curPassAtt
+      let qbRushBonusDen = wPassAtt;
+      if (pos === 'QB' && qbV47Enabled) {
+        qbRushBonusDen = curPassAtt + priorDecQbRushBonusW;
+        if (throughWeek > 0 && curPassAtt >= 300 && priorDecQbAtt > 0) {
+          const maxPriorW = qbV47BreakoutTaper * curPassAtt;
+          const taperScale = priorDecQbAtt > maxPriorW ? maxPriorW / priorDecQbAtt : 1.0;
+          if (taperScale < 1.0) {
+            wPassAtt = curPassAtt + priorDecQbAtt * taperScale;
+            wPassProd = curQbPassProd + priorDecQbPassProd * taperScale;
+            wNonSackZ = curQbNonSackZ + priorDecQbNonSackZ * taperScale;
+            wNonSackW = curQbNonSackW + priorDecQbNonSackW * taperScale;
+            const rTaper = priorDecQbRushBonusW > maxPriorW ? maxPriorW / priorDecQbRushBonusW : 1.0;
+            wRushBonusSum = curQbRushBonusSum + priorDecQbRushBonusSum * rTaper;
+            qbRushBonusDen = curPassAtt + priorDecQbRushBonusW * rTaper;
+          }
+        }
+      }
+
+      // v4.1/v4.5/v4.7: Override walk-on HS prior for QBs (>=150 prior OR >=150 career pass_att) and RBs (>=150 carries)!
       let priorZ = rec.basePriorZ;
       if (pos === 'QB' && priorZ < 0 && priorPassAtt >= 150 && priorOnlyPassW > 0) {
         const priorCollegeMean = priorOnlyPassProd / priorOnlyPassW;
         priorZ = clamp(priorCollegeMean * (priorPassAtt / (priorPassAtt + 120)), -0.35, 1.5);
+      } else if (pos === 'QB' && qbV47Enabled && priorZ < 0 && (curPassAtt + priorPassAtt) >= 150) {
+        // Breakout walk-on / low-recruit with 150+ real FBS pass attempts: reset obsolete negative HS prior to 0.0
+        priorZ = 0;
       } else if (pos === 'RB' && rbV45Enabled && priorZ < 0 && priorRushCar >= 150 && priorOnlyRushW > 0) {
         const priorCollegeMean = priorOnlyRushProd / priorOnlyRushW;
         priorZ = clamp(priorCollegeMean * (priorRushCar / (priorRushCar + 100)), -0.35, 1.5);
@@ -1819,9 +1928,19 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
       const preKeyRb = `${team}|RB|${normName(p.name)}`;
       const preRatingRb = inputs.preseasonLookup?.get(preKeyRb) ?? 75;
 
-      // v4.1/v4.5: Tighter LTD_GP injury protection for QBs & RBs (uses fractional workload_gp for RBs!)
+      // v4.1/v4.5/v4.7: Tighter LTD_GP injury protection for QBs & RBs (uses fractional workload_gp!)
       const rbEffWgpCheck = curEffWgp > 0 ? curEffWgp : curGp;
-      const injuryLimited = pos === 'QB'
+      const qbEffWgpCheck = curQbEffWgp > 0 ? curQbEffWgp : curGp;
+      const qbPassAttPerWgp = qbEffWgpCheck > 0 ? curPassAtt / Math.max(0.5, qbEffWgpCheck) : 0;
+      const qbPassAttPerGp = curGp > 0 ? curPassAtt / curGp : 0;
+      const injuryLimited = (pos === 'QB' && qbV47Enabled)
+        ? (
+            throughWeek > 0 && tG >= 4 && qbEffWgpCheck < 0.72 * tG && (
+              priorSeasonPassAtt >= 200 ||
+              (qbEffWgpCheck >= 5 && qbPassAttPerGp >= 22)
+            )
+          )
+        : pos === 'QB'
         ? (
             throughWeek > 0 && tG >= 4 && curGp < 0.65 * tG && (
               (preRatingQb >= 82 && (curPassAtt >= 60 || priorSeasonPassAtt >= 150)) ||
@@ -1873,27 +1992,31 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
       let rbRetBonusZ: number | undefined;
       let rbYouthAdjZ: number | undefined;
       if (pos === 'QB') {
-        // v4.3: 100% pure passing base (shrunk by pass_att) + floored/capped additive rushing bonus (0..+0.30z)
-        const kp = PRIOR_SHRINK_K.QB * kMult;
+        // v4.3/v4.7: 100% pure passing base (shrunk by pass_att) + floored/capped additive rushing bonus
+        const kp = (qbV47Enabled ? qbV47KPrior : PRIOR_SHRINK_K.QB) * kMult;
+        const rCapLocal = qbV47Enabled ? qbV47RushCap : 0.30;
         const anchorZ = injuryLimited && (prevStarter || priorSeasonPassAtt >= 150) && priorOnlyPassW > 0
           ? 0.55 * (priorOnlyPassProd / priorOnlyPassW) + 0.45 * priorZ
           : priorZ;
         passBaseZ = wPassAtt > 0 ? (wPassProd + kp * anchorZ) / (wPassAtt + kp) : anchorZ;
-        rushBonusZ = wPassAtt > 0 ? clamp(wRushBonusSum / wPassAtt, 0, 0.30) : 0;
-        // Proven Youth / Breakout-Age Credit (strictly careerPassAtt >= 150 & passBaseZ > -0.25; 0.0 for 0-snap FR!)
+        rushBonusZ = qbRushBonusDen > 0 ? clamp(wRushBonusSum / qbRushBonusDen, 0, rCapLocal) : 0;
+        // Proven Youth / Breakout-Age Credit (v4.7 tightens to careerPassAtt >= 220 & curPassAttPerWgp >= 21)
         // Guard: require matched HS recruit year (avoids giving D2/JUCO transfers like Chambliss fake FR/SO credit)
         const careerPassAtt = curPassAtt + priorPassAtt;
         const verifiedYoung = !rec.matched || rec.recruitYear == null
           ? (p.year != null && p.year <= 2 && eYr != null && eYr >= targetSeason - 1 && !isTransfer)
           : (targetSeason - rec.recruitYear + 1 <= 2);
         const isD2Like = !rec.matched && careerPassAtt >= 300 && (p.year == null || p.year >= 3 || yr >= 2);
-        if (careerPassAtt >= 150 && passBaseZ > -0.25 && verifiedYoung && !isD2Like) {
+        const youthVolOk = qbV47Enabled
+          ? (careerPassAtt >= 220 && (throughWeek === 0 ? (prevGp > 0 && priorSeasonPassAtt / Math.max(1, prevGp) >= 21) : qbPassAttPerWgp >= 21))
+          : (careerPassAtt >= 150);
+        if (youthVolOk && passBaseZ > -0.25 && verifiedYoung && !isD2Like) {
           const effScale = clamp((passBaseZ + 0.25) / 1.0, 0, 1);
           if (yr === 1) youthAdjZ = round3(0.15 * effScale);
           else if (yr === 2) youthAdjZ = round3(0.09 * effScale);
         }
         rawZ = passBaseZ + rushBonusZ + youthAdjZ;
-        prodZ = wPassAtt > 0 ? clamp((wPassProd / wPassAtt) + rushBonusZ, -3, 3.4) : null;
+        prodZ = wPassAtt > 0 ? clamp((wPassProd / wPassAtt) + rushBonusZ, -3, qbV47Enabled ? 3.55 : 3.4) : null;
       } else if (pos === 'RB' && rbV45Enabled) {
         // v4.5: 100% pure rushing base (shrunk on FBS-weighted carries) + capped additive rec (0..+0.25z) + ret (0..+0.08z)
         const kRb = 115 * kMult;
@@ -1962,7 +2085,9 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
         curRushCar: pos === 'RB' ? curWRushCar || curRushCar : undefined,
         curRec: pos === 'RB' ? curRec : undefined,
         priorRushCar: pos === 'RB' ? priorRushCar : undefined,
-        effWorkloadGp: pos === 'RB' ? round2(curEffWgp > 0 ? curEffWgp : curGp) : undefined,
+        effWorkloadGp: pos === 'RB'
+          ? round2(curEffWgp > 0 ? curEffWgp : curGp)
+          : (pos === 'QB' && qbV47Enabled ? round2(curQbEffWgp > 0 ? curQbEffWgp : curGp) : undefined),
         rbRushBaseZ,
         rbExplRateZ: pos === 'RB' && rbV45Enabled && wRbRushCar > 0 ? round3(wRbExplSum / wRbRushCar) : undefined,
         rbExplPgZ: pos === 'RB' && rbV46bEnabled && wRbRushCar > 0 ? round3(wRbExplPgSum / wRbRushCar) : undefined,
@@ -2050,6 +2175,7 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
   }
 
   const qbOffTalentByTeam: Record<string, number> = {};
+  const rbTeamPassOffByTeam: Record<string, number> = {};
   for (const t of teams) {
     // Pure non-QB offensive cast, anchored 70% to preseason roster talent to break QB -> WR/OL circularity
     const preOlZ = stdUnitPrior.OL[t] ?? 0;
@@ -2134,9 +2260,11 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
       const curPassZ = 0.50 * (stdRosterUnitPre.QB[t] ?? 0) + 0.35 * (stdRosterUnitPre.WR[t] ?? 0) + 0.15 * (stdRosterUnitPre.TE[t] ?? 0);
       const curPassRidge = inputs.nonQbCurrentSeasonContext?.ridgePassOffZ?.[t];
       // v4.6b: blend actual point-in-time smooth6 ridge_pass_off_z into passing-threat stacked-box cast
-      const teamPassOffZ = (rbV46bEnabled && throughWeek > 0 && curPassRidge !== undefined)
+      const computedTeamPassOffZ = (rbV46bEnabled && throughWeek > 0 && curPassRidge !== undefined)
         ? clamp((throughWeek >= 99 ? 1.0 : clamp((throughWeek - 3) / 7, 0, 1)) * curPassRidge + (1 - (throughWeek >= 99 ? 1.0 : clamp((throughWeek - 3) / 7, 0, 1))) * prePassZ, -2.5, 2.5)
         : (throughWeek === 0 ? prePassZ : clamp(0.70 * prePassZ + 0.30 * curPassZ, -2.5, 2.5));
+      rbTeamPassOffByTeam[t] = computedTeamPassOffZ;
+      const teamPassOffZ = inputs.rbTeamPassOffOverride?.[t] ?? computedTeamPassOffZ;
       const ownRunCastZ = rbV46Enabled
         ? (hasCoachVot
             ? clamp(0.55 * ownOlZ + 0.25 * teamPassOffZ + 0.20 * teamCoachVotZ, -2.5, 2.5)
@@ -2281,12 +2409,23 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
           rating = round2(Math.min(rating, 84.5));
         }
 
-        // v4.1: Smooth in-season volume confidence ramp on QB current_rating (unless LTD_GP-protected)
+        // v4.1/v4.7: Smooth in-season volume confidence ramp on QB current_rating (unless LTD_GP-protected)
         if (pos === 'QB' && throughWeek >= 6 && !pl.injuryLimited) {
-          const curEffVol = pl.curPassAtt + 0.5 * pl.curAdjRushAtt;
-          const volConf = clamp(curEffVol / 160, 0, 1);
-          if (volConf < 1.0 && rating > 79.0) {
-            rating = round2(79.0 + (rating - 79.0) * (0.25 + 0.75 * volConf));
+          if (qbV47Enabled) {
+            const targetAtt = throughWeek >= 99 ? 220 : Math.min(220, Math.max(95, throughWeek * 18));
+            const curAttPg = pl.curPassAtt / Math.max(1, pl.curGp);
+            const totConf = clamp(pl.curPassAtt / targetAtt, 0, 1);
+            const rateConf = pl.curGp >= 4 ? clamp((curAttPg - 12.0) / (21.0 - 12.0), 0, 1) : 1.0;
+            const volConf = Math.min(totConf, rateConf);
+            if (volConf < 1.0 && rating > 76.0) {
+              rating = round2(76.0 + (rating - 76.0) * (0.20 + 0.80 * volConf));
+            }
+          } else {
+            const curEffVol = pl.curPassAtt + 0.5 * pl.curAdjRushAtt;
+            const volConf = clamp(curEffVol / 160, 0, 1);
+            if (volConf < 1.0 && rating > 79.0) {
+              rating = round2(79.0 + (rating - 79.0) * (0.25 + 0.75 * volConf));
+            }
           }
         }
         // v4.5: Smooth in-season workload confidence ramp & rotational-backup cap on RB current_rating
@@ -2382,7 +2521,8 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
     depthChartPlayers,
     allPlayersByTeamPos: finalByTeamPos,
     qbOffTalentByTeam,
-    qbOverallRosterTalentByTeam: overallRosterTalentZ
+    qbOverallRosterTalentByTeam: overallRosterTalentZ,
+    rbTeamPassOffByTeam
   };
 }
 

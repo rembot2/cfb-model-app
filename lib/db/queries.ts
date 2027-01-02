@@ -1,5 +1,6 @@
 import { getPublicSupabase } from './client';
 import { summarizeClv, type ClvSummary } from '@/lib/model/clv';
+import { fromDisplayToModelTeamRating } from '@/lib/model/team-display-scale';
 import type { SimGame, SimTeam } from '@/lib/model/simulator';
 
 export async function fetchDashboardData() {
@@ -543,13 +544,13 @@ export async function fetchSimulatorData(requestedSeason?: number) {
       return {
         team,
         conference: confMap.get(team) ?? '',
-        composite: Number(r.composite ?? 75),
-        offRating: Number(r.off_rating ?? 75),
-        defRating: Number(r.def_rating ?? 75),
-        passOff: Number(r.pass_off_rating ?? 75),
-        passDef: Number(r.pass_def_rating ?? 75),
-        rushOff: Number(r.rush_off_rating ?? 75),
-        rushDef: Number(r.rush_def_rating ?? 75),
+        composite: fromDisplayToModelTeamRating(Number(r.composite ?? 75), 'composite'),
+        offRating: fromDisplayToModelTeamRating(Number(r.off_rating ?? 75), 'offDef'),
+        defRating: fromDisplayToModelTeamRating(Number(r.def_rating ?? 75), 'offDef'),
+        passOff: fromDisplayToModelTeamRating(Number(r.pass_off_rating ?? 75), 'sub'),
+        passDef: fromDisplayToModelTeamRating(Number(r.pass_def_rating ?? 75), 'sub'),
+        rushOff: fromDisplayToModelTeamRating(Number(r.rush_off_rating ?? 75), 'sub'),
+        rushDef: fromDisplayToModelTeamRating(Number(r.rush_def_rating ?? 75), 'sub'),
         passRate: Number(r.pass_rate ?? 0.5),
         unitPassOff: Number(u?.pass_off_unit ?? 75),
         unitRushOff: Number(u?.rush_off_unit ?? 75),

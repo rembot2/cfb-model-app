@@ -37,6 +37,7 @@ import {
 } from '../lib/model/predict';
 import { buildMlFeaturesFromRatings, predictMlGame, ML_MODEL_METADATA } from '../lib/model/ml-predict';
 import { round2, roundToHalf } from '../lib/model/math';
+import { toDisplayTeamRating } from '../lib/model/team-display-scale';
 import type { Rating } from '../lib/model/types';
 
 const REPO = process.cwd();
@@ -998,15 +999,25 @@ async function main() {
     for (const r of endRatings) {
       const p = engCur.ratingsByTeam[r.team];
       const pr = prevEndMap.get(r.team);
+      const dispComp = toDisplayTeamRating(r.rawComposite ?? r.composite, 'composite');
+      const dispOff = toDisplayTeamRating(r.rawOffRating ?? r.offRating, 'offDef');
+      const dispDef = toDisplayTeamRating(r.rawDefRating ?? r.defRating, 'offDef');
+      const dispRO = toDisplayTeamRating(r.rawRushOff ?? r.rushOff, 'sub');
+      const dispPO = toDisplayTeamRating(r.rawPassOff ?? r.passOff, 'sub');
+      const dispRD = toDisplayTeamRating(r.rawRushDef ?? r.rushDef, 'sub');
+      const dispPD = toDisplayTeamRating(r.rawPassDef ?? r.passDef, 'sub');
+      const prevComp = pr ? toDisplayTeamRating(pr.rawComposite ?? pr.composite, 'composite') : dispComp;
+      const prevOff = pr ? toDisplayTeamRating(pr.rawOffRating ?? pr.offRating, 'offDef') : dispOff;
+      const prevDef = pr ? toDisplayTeamRating(pr.rawDefRating ?? pr.defRating, 'offDef') : dispDef;
       ratingRows.push({
-        season, team: r.team, off_rating: round2(r.offRating), def_rating: round2(r.defRating), composite: round2(r.composite), games: r.games,
-        rush_off_rating: round2(r.rushOff), pass_off_rating: round2(r.passOff), rush_def_rating: round2(r.rushDef), pass_def_rating: round2(r.passDef),
+        season, team: r.team, off_rating: dispOff, def_rating: dispDef, composite: dispComp, games: r.games,
+        rush_off_rating: dispRO, pass_off_rating: dispPO, rush_def_rating: dispRD, pass_def_rating: dispPD,
         qb_rating: p?.QB ?? 75, rb_rating: p?.RB ?? 75, wr_rating: p?.WR ?? 75, te_rating: p?.TE ?? 75, ol_rating: p?.OL ?? 75,
         dl_rating: p?.DL ?? 75, lb_rating: p?.LB ?? 75, cb_rating: p?.CB ?? 75, s_rating: p?.S ?? 75, k_rating: 75, p_rating: 75,
         source_sheet: 'v4-weekly-zero-on3', source: 'v4-weekly-zero-on3',
-        off_rating_delta: pr ? round2(r.offRating - pr.offRating) : 0,
-        def_rating_delta: pr ? round2(r.defRating - pr.defRating) : 0,
-        composite_delta: pr ? round2(r.composite - pr.composite) : 0,
+        off_rating_delta: pr ? round2(dispOff - prevOff) : 0,
+        def_rating_delta: pr ? round2(dispDef - prevDef) : 0,
+        composite_delta: pr ? round2(dispComp - prevComp) : 0,
         pass_rate: round4(r.passRate ?? 0.5),
         synced_at: nowIso
       });

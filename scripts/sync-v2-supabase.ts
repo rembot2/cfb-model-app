@@ -608,6 +608,16 @@ async function main() {
     teV49BreakoutTaper: getNumArg('--te-taper', 0.35)
   } : { enableTeV49: false };
   const teAlphaArg = teV49Enabled ? getNumArg('--te-alpha', 1.10) : 1.0;
+  const depthV5Enabled = !process.argv.includes('--no-depth-v5');
+  const depthV5Opts = depthV5Enabled ? {
+    enableDepthV5: true,
+    depthV5RecentW: getNumArg('--dv5-recentw', 0.25),
+    depthV5DecayHorizon: getNumArg('--dv5-horizon', 4),
+    depthV5WTalent: getNumArg('--dv5-wtalent', 0.25),
+    depthV5IncBonus: getNumArg('--dv5-inc', 0.10),
+    depthV5SameTierMult: getNumArg('--dv5-same', 0.85),
+    depthV5UpTierMult: getNumArg('--dv5-up', 0.40)
+  } : { enableDepthV5: false };
   const qbV47Opts = qbV47Enabled ? {
     enableQbV47: true,
     qbV47DiffSchoolDisc: getNumArg('--qb-disc', 0.45),
@@ -738,7 +748,8 @@ async function main() {
       rbTeamPassOffOverride: v46cPreRef?.rbTeamPassOffByTeam,
       ...qbV47Opts,
       ...wrV48Opts,
-      ...teV49Opts
+      ...teV49Opts,
+      ...depthV5Opts
     });
     engPreBySeason.set(s, engPre);
 
@@ -789,7 +800,8 @@ async function main() {
       rbRelYpcMode: 'drop',
       ...qbV47Opts,
       ...wrV48Opts,
-      ...teV49Opts
+      ...teV49Opts,
+      ...depthV5Opts
     });
     engCurBySeason.set(s, engCur);
 
@@ -948,7 +960,8 @@ async function main() {
             rbRelYpcMode: 'drop',
             ...qbV47Opts,
             ...wrV48Opts,
-            ...teV49Opts
+            ...teV49Opts,
+            ...depthV5Opts
           });
       engByWk.set(wk, engWk);
 

@@ -583,6 +583,25 @@ async function main() {
   }
 
   const qbCtxMode = process.argv.includes('--qb-ctx-mode') ? process.argv[process.argv.indexOf('--qb-ctx-mode') + 1] : 'smooth6';
+  const getNumArg = (flag: string, def: number) => {
+    const idx = process.argv.indexOf(flag);
+    return idx >= 0 && process.argv[idx + 1] ? Number(process.argv[idx + 1]) : def;
+  };
+  const qbV47Enabled = !process.argv.includes('--no-qb-v47');
+  const qbV47Opts = qbV47Enabled ? {
+    enableQbV47: true,
+    qbV47DiffSchoolDisc: getNumArg('--qb-disc', 0.45),
+    qbV47BreakoutTaper: getNumArg('--qb-taper', 0.25),
+    qbV47KPrior: getNumArg('--qb-kprior', 100),
+    qbV47RushWeight: getNumArg('--qb-rw', 0.30),
+    qbV47RushCap: getNumArg('--qb-rcap', 0.42),
+    qbV47PassWeights: {
+      ppa: 0.30, succ: 0.18, ypa: 0.14,
+      comp: Number((0.16 - getNumArg('--qb-td', 0.10)).toFixed(2)),
+      ypg: 0.12, intAvoid: 0.10,
+      passTd: getNumArg('--qb-td', 0.10)
+    }
+  } : { enableQbV47: false };
   const nonQbAlphaMode = process.argv.includes('--nonqb-alpha') ? process.argv[process.argv.indexOf('--nonqb-alpha') + 1] : 'v46c_085';
   const nonQbOppAdjAlpha = nonQbAlphaMode === 'v46c_085'
     ? { rb: 0.85, wr: 1.0, te: 1.0, dl: 0.22, lb: 0.22, cb: 0.22, s: 0.22 }
@@ -685,11 +704,19 @@ async function main() {
   for (const s of [2022, 2023, 2024, 2025, 2026]) {
     const retRows = readP3(`returning-${s}.json`);
     const offCoachVotByTeam = offCoachVotMapBySeason.get(s);
-    const engPre = computePlayerRatingsThroughWeek({
+    const v46cPreRef = qbV47Enabled ? computePlayerRatingsThroughWeek({
       season: s, throughWeek: 0, roster: rostersBySeason[s], priorRosters: rostersBySeason,
       recruits: allRecruits, weeklyBySeason, teamSeasonStats: allTeamStats,
       teamConferences: confBySeason, seasonContexts, returningProd: retRows, fbsTeams: fbsSet,
       offCoachVotByTeam, nonQbOppAdjAlpha, enableRbV45: true, enableRbV46: true, enableRbV46b: true, enableRbV46c: true, rbRelYpcMode: 'drop'
+    }) : undefined;
+    const engPre = computePlayerRatingsThroughWeek({
+      season: s, throughWeek: 0, roster: rostersBySeason[s], priorRosters: rostersBySeason,
+      recruits: allRecruits, weeklyBySeason, teamSeasonStats: allTeamStats,
+      teamConferences: confBySeason, seasonContexts, returningProd: retRows, fbsTeams: fbsSet,
+      offCoachVotByTeam, nonQbOppAdjAlpha, enableRbV45: true, enableRbV46: true, enableRbV46b: true, enableRbV46c: true, rbRelYpcMode: 'drop',
+      rbTeamPassOffOverride: v46cPreRef?.rbTeamPassOffByTeam,
+      ...qbV47Opts
     });
     engPreBySeason.set(s, engPre);
 
@@ -706,7 +733,7 @@ async function main() {
       teamConferences: confBySeason, seasonContexts, returningProd: retRows,
       preseasonLookup: preMap, fbsTeams: fbsSet, offCoachVotByTeam, qbCurrentSeasonContext: qbCurCtx
     });
-    const engCur = computePlayerRatingsThroughWeek({
+    const v46cCurRef = qbV47Enabled ? computePlayerRatingsThroughWeek({
       season: s, throughWeek: 99, roster: rostersBySeason[s], priorRosters: rostersBySeason,
       recruits: allRecruits, weeklyBySeason, teamSeasonStats: allTeamStats,
       teamConferences: confBySeason, seasonContexts, returningProd: retRows,
@@ -721,6 +748,24 @@ async function main() {
       enableRbV46b: true,
       enableRbV46c: true,
       rbRelYpcMode: 'drop'
+    }) : undefined;
+    const engCur = computePlayerRatingsThroughWeek({
+      season: s, throughWeek: 99, roster: rostersBySeason[s], priorRosters: rostersBySeason,
+      recruits: allRecruits, weeklyBySeason, teamSeasonStats: allTeamStats,
+      teamConferences: confBySeason, seasonContexts, returningProd: retRows,
+      preseasonLookup: preMap, fbsTeams: fbsSet, offCoachVotByTeam,
+      qbCurrentSeasonContext: qbCurCtx,
+      nonQbCurrentSeasonContext: qbCurCtx,
+      nonQbOppAdjAlpha,
+      qbOffTalentOverride: v43Ref.qbOffTalentByTeam,
+      qbOverallRosterTalentOverride: v43Ref.qbOverallRosterTalentByTeam,
+      rbTeamPassOffOverride: v46cCurRef?.rbTeamPassOffByTeam,
+      enableRbV45: true,
+      enableRbV46: true,
+      enableRbV46b: true,
+      enableRbV46c: true,
+      rbRelYpcMode: 'drop',
+      ...qbV47Opts
     });
     engCurBySeason.set(s, engCur);
 
@@ -835,7 +880,7 @@ async function main() {
   const backtestEvalRecords: Array<{
     season: number; week: number; weekLabel: string; pickResult: string; marginError: number;
     predMargin: number; actualMargin: number; hasVegas: boolean; vegasDiff: number | null;
-    absVegasDiff: number | null; vegasResult: string; clvOutcome?: string | null; clvPts?: number | null;
+    absVegasDiff: number | null; vegasResult: string; vegasOpenResult: string; clvOutcome?: string | null; clvPts?: number | null;
   }> = [];
 
   for (const season of [2022, 2023, 2024, 2025, 2026]) {
@@ -876,7 +921,8 @@ async function main() {
             enableRbV46: true,
             enableRbV46b: true,
             enableRbV46c: true,
-            rbRelYpcMode: 'drop'
+            rbRelYpcMode: 'drop',
+            ...qbV47Opts
           });
       engByWk.set(wk, engWk);
 
@@ -995,6 +1041,7 @@ async function main() {
         const vSpreadText = vSpread !== null ? `${ht} ${formatSignedSpread(vSpread)}` : null;
         const modelVegasDiff = vSpread !== null ? round2((-ml.mlHomeMarginRaw) - vSpread) : null;
         const vGrade = vSpread !== null ? gradeModelVsVegas(ht, at, vSpread, -ml.mlHomeMarginRaw, actualMargin) : { pick: '', result: '', atsMargin: null };
+        const vOpenGrade = vOpen !== null ? gradeModelVsVegas(ht, at, vOpen, -ml.mlHomeMarginRaw, actualMargin) : { pick: '', result: '', atsMargin: null };
         const weekLabel = String(g.season_type || 'regular').toLowerCase() === 'postseason' ? 'Bowl/Post' : `Week ${wk}`;
 
         backtestRows.push({
@@ -1027,6 +1074,7 @@ async function main() {
           hasVegas: vSpread !== null, vegasDiff: modelVegasDiff,
           absVegasDiff: modelVegasDiff !== null ? Math.abs(modelVegasDiff) : null,
           vegasResult: vGrade.result || '',
+          vegasOpenResult: vOpenGrade.result || '',
           clvOutcome: clvObj?.outcome ?? null,
           clvPts: clvObj?.clvPoints ?? null
         });
@@ -1097,10 +1145,11 @@ async function main() {
     const mae = mean(list.map((r) => r.marginError));
     const vList = list.filter((r) => r.hasVegas);
     const vW = vList.filter((r) => r.vegasResult === 'WIN').length, vL = vList.filter((r) => r.vegasResult === 'LOSS').length, vP = vList.filter((r) => r.vegasResult === 'PUSH').length;
-    console.log(`${lbl.padEnd(28)} | n=${String(list.length).padStart(4)} pick=${(c / (c + w) * 100).toFixed(2)}% mae=${mae.toFixed(2)} ats=${vW}-${vL}-${vP} (${(vW / Math.max(1, vW + vL) * 100).toFixed(2)}%)`);
+    const oW = list.filter((r) => r.vegasOpenResult === 'WIN').length, oL = list.filter((r) => r.vegasOpenResult === 'LOSS').length, oP = list.filter((r) => r.vegasOpenResult === 'PUSH').length;
+    console.log(`${lbl.padEnd(28)} | n=${String(list.length).padStart(4)} pick=${(c / (c + w) * 100).toFixed(2)}% mae=${mae.toFixed(2)} atsClose=${vW}-${vL}-${vP} (${(vW / Math.max(1, vW + vL) * 100).toFixed(2)}%) atsOpen=${oW}-${oL}-${oP} (${(oW / Math.max(1, oW + oL) * 100).toFixed(2)}%)`);
     return mae;
   };
-  console.log('\n=== GATE 2 PARITY CHECK (Phase 7 Weekly-Updated v4 Player Engine) ===');
+  console.log(`\n=== GATE 2 PARITY CHECK (qbV47=${qbV47Enabled ? `ON kP=${qbV47Opts.qbV47KPrior} tap=${qbV47Opts.qbV47BreakoutTaper} d=${qbV47Opts.qbV47DiffSchoolDisc} rw=${qbV47Opts.qbV47RushWeight} td=${qbV47Opts.qbV47PassWeights?.passTd}` : 'OFF (v4.6c)'}) ===`);
   reportSlice('2022–2025 Weekly v4', backtestEvalRecords.filter((r) => r.season <= 2025));
   reportSlice('2026 OOS Weekly v4', backtestEvalRecords.filter((r) => r.season === 2026));
   reportSlice('2026 OOS Wks 1–4', backtestEvalRecords.filter((r) => r.season === 2026 && r.week <= 4));

@@ -629,7 +629,7 @@ async function main() {
   };
   const dlV52Enabled = !process.argv.includes('--no-dl-v52');
   const lbV53Enabled = !process.argv.includes('--no-lb-v53');
-  const cbV54Enabled = process.argv.includes('--cb-v54');
+  const cbV54Enabled = !process.argv.includes('--no-cb-v54');
   const sV55Enabled = process.argv.includes('--s-v55');
   const defV52Opts = {
     enableDlV52: dlV52Enabled,
@@ -639,8 +639,9 @@ async function main() {
     lbV53TeamDefW: getNumArg('--lb-tw', 0.45),
     lbV53KPrior: getNumArg('--lb-k', 40),
     enableCbV54: cbV54Enabled,
-    cbV54TeamDefW: getNumArg('--cb-tw', 0.45),
+    cbV54TeamDefW: getNumArg('--cb-tw', 0.50),
     cbV54KPrior: getNumArg('--cb-k', 34),
+    cbV54DepthWeights: cbV54Enabled ? [0.36, 0.28, 0.20, 0.08, 0.08] : undefined,
     enableSV55: sV55Enabled,
     sV55TeamDefW: getNumArg('--s-tw', 0.40),
     sV55KPrior: getNumArg('--s-k', 36),
@@ -648,7 +649,7 @@ async function main() {
   };
   const dlAlphaArg = dlV52Enabled ? getNumArg('--dl-alpha', 0.40) : 0.22;
   const lbAlphaArg = lbV53Enabled ? getNumArg('--lb-alpha', 0.45) : 0.22;
-  const cbAlphaArg = cbV54Enabled ? getNumArg('--cb-alpha', 0.40) : 0.22;
+  const cbAlphaArg = cbV54Enabled ? getNumArg('--cb-alpha', 0.45) : 0.22;
   const sAlphaArg = sV55Enabled ? getNumArg('--s-alpha', 0.40) : 0.22;
   const qbV47Opts = qbV47Enabled ? {
     enableQbV47: true,

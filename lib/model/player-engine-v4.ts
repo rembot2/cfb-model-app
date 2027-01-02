@@ -891,6 +891,7 @@ type SeasonScoredStat = {
   wrOppDbTalentZ?: number;
   teBaseProdZ?: number;
   teRushBonusZ?: number;
+  legacyDefProdZ?: number;
 };
 
 export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V4PlayerEngineResult {
@@ -2198,7 +2199,10 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
           const teamPassDef = nonQbCtx?.ridgePassDefZ?.[x.agg.team] ?? nonQbCtx?.ridgeDefZ?.[x.agg.team] ?? 0;
           const teamDef = nonQbCtx?.ridgeDefZ?.[x.agg.team] ?? 0;
           let raw = 0;
+          let legRaw = 0;
           if (pos === 'LB') {
+            legRaw = 0.30 * (stZ.get(k) ?? 0) + 0.18 * (tZ.get(k) ?? 0) + 0.20 * (epaZ.get(k) ?? 0) +
+                     0.12 * (msZ.get(k) ?? 0) + 0.10 * ((pbuZ.get(k) ?? 0) + (intZ.get(k) ?? 0)) * 0.5 + 0.10 * teamRushDef;
             if (lbV53Enabled) {
               const tW = clamp(inputs.lbV53TeamDefW ?? 0.25, 0, 0.55);
               const indW = 1 - tW;
@@ -2211,10 +2215,11 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
                   0.14 * (pdOnlyZ.get(k) ?? 0) + 0.14 * (intCleanZ.get(k) ?? 0);
               raw = indW * ind + tW * (0.55 * teamRushDef + 0.45 * teamPassDef);
             } else {
-              raw = 0.30 * (stZ.get(k) ?? 0) + 0.18 * (tZ.get(k) ?? 0) + 0.20 * (epaZ.get(k) ?? 0) +
-                    0.12 * (msZ.get(k) ?? 0) + 0.10 * ((pbuZ.get(k) ?? 0) + (intZ.get(k) ?? 0)) * 0.5 + 0.10 * teamRushDef;
+              raw = legRaw;
             }
           } else if (pos === 'CB') {
+            legRaw = 0.24 * (pbuZ.get(k) ?? 0) + 0.20 * (intZ.get(k) ?? 0) + 0.18 * (epaZ.get(k) ?? 0) +
+                     0.12 * (stZ.get(k) ?? 0) + 0.26 * teamPassDef;
             if (cbV54Enabled) {
               const tW = clamp(inputs.cbV54TeamDefW ?? 0.38, 0, 0.60);
               const indW = 1 - tW;
@@ -2225,10 +2230,11 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
                 : 0.38 * (intCleanZ.get(k) ?? 0) + 0.28 * (pdOnlyZ.get(k) ?? 0) + 0.18 * (tdZ.get(k) ?? 0) + 0.16 * (tZ.get(k) ?? 0);
               raw = indW * ind + tW * (0.80 * teamPassDef + 0.20 * teamDef);
             } else {
-              raw = 0.24 * (pbuZ.get(k) ?? 0) + 0.20 * (intZ.get(k) ?? 0) + 0.18 * (epaZ.get(k) ?? 0) +
-                    0.12 * (stZ.get(k) ?? 0) + 0.26 * teamPassDef;
+              raw = legRaw;
             }
           } else {
+            legRaw = 0.24 * (stZ.get(k) ?? 0) + 0.20 * (intZ.get(k) ?? 0) + 0.16 * (pbuZ.get(k) ?? 0) +
+                     0.16 * (epaZ.get(k) ?? 0) + 0.08 * (tZ.get(k) ?? 0) + 0.16 * teamPassDef;
             if (sV55Enabled) {
               const tW = clamp(inputs.sV55TeamDefW ?? 0.30, 0, 0.55);
               const indW = 1 - tW;
@@ -2239,14 +2245,14 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
                 : 0.38 * (intCleanZ.get(k) ?? 0) + 0.24 * (pdOnlyZ.get(k) ?? 0) + 0.20 * (tZ.get(k) ?? 0) + 0.18 * (tdZ.get(k) ?? 0);
               raw = indW * ind + tW * (0.70 * teamPassDef + 0.30 * teamRushDef);
             } else {
-              raw = 0.24 * (stZ.get(k) ?? 0) + 0.20 * (intZ.get(k) ?? 0) + 0.16 * (pbuZ.get(k) ?? 0) +
-                    0.16 * (epaZ.get(k) ?? 0) + 0.08 * (tZ.get(k) ?? 0) + 0.16 * teamPassDef;
+              raw = legRaw;
             }
           }
           pushScored({
             season: s, team: x.agg.team, cfbd_id: x.agg.cfbd_id, name: x.agg.name,
             pos, subPos: null, gp: x.agg.gp, vol: x.vol, estSnapsPg: x.snapsPg,
             prodZ: clamp(raw + posAlpha * opp, -3, 3.2),
+            legacyDefProdZ: upgraded ? clamp(legRaw + 0.22 * opp, -3, 3.2) : undefined,
             passAtt: 0, passProdZ: 0, rushAtt: 0, rushProdZ: 0,
             teamGames: x.tg, defPd: x.agg.def_pd, defTot: x.agg.def_tot
           });
@@ -2512,7 +2518,8 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
         const tPenalty = (pos === 'QB' || (pos === 'RB' && rbV45Enabled) || (pos === 'WR' && wrV48Enabled) || (pos === 'TE' && teV49Enabled) || defUp)
           ? 0.22 * clamp(Math.max(0, rawShift), 0, 1.5)
           : (h.team !== team ? 0.22 * clamp(rawShift, -1.5, 1.5) : 0);
-        const hProd = clamp(h.prodZ - tPenalty, -3, (pos === 'WR' && wrV48Enabled) ? 3.35 : (pos === 'TE' && teV49Enabled) ? 3.75 : 3.2);
+        const useProdVal = (DEF_GROUPS.includes(pos) && !defUp && h.legacyDefProdZ !== undefined) ? h.legacyDefProdZ : h.prodZ;
+        const hProd = clamp(useProdVal - tPenalty, -3, (pos === 'WR' && wrV48Enabled) ? 3.35 : (pos === 'TE' && teV49Enabled) ? 3.75 : 3.2);
         const isWrDiffSchool = pos === 'WR' && wrV48Enabled && h.season < targetSeason && h.team !== team;
         const isTeDiffSchool = pos === 'TE' && teV49Enabled && h.season < targetSeason && h.team !== team;
         const isDefDiffSchool = defUp && h.season < targetSeason && h.team !== team;

@@ -157,6 +157,7 @@ export type V4PlayerDepthRecord = {
   wrQualityGate?: number;
   wrSupportAdjZ?: number;
   priorRec?: number;
+  wrTaperDir?: 'up' | 'down' | 'none';
 };
 
 export type V4PlayerEngineInputs = {
@@ -234,6 +235,8 @@ export type V4PlayerEngineInputs = {
   wrV48BreakoutTaper?: number;
   /** v4.8: former-school volume discount for prior WR seasons (default 0.45). */
   wrV48DiffSchoolDisc?: number;
+  /** v4.8b: remove circular negative elite-cast tax (floor wrSupportAdjZ >= 0) & make breakoutTaper upward-only. */
+  enableWrV48b?: boolean;
 };
 
 export type V4PlayerEngineResult = {
@@ -852,6 +855,7 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
   const qbV47PassW = inputs.qbV47PassWeights ?? { ppa: 0.30, succ: 0.18, ypa: 0.14, comp: 0.06, ypg: 0.12, intAvoid: 0.10, passTd: 0.10 };
   const qbV47KPrior = inputs.qbV47KPrior ?? 100;
   const wrV48Enabled = Boolean(inputs.enableWrV48);
+  const wrV48bEnabled = wrV48Enabled && Boolean(inputs.enableWrV48b);
   const wrV48KPrior = inputs.wrV48KPrior ?? 40;
   const wrV48BreakoutTaper = inputs.wrV48BreakoutTaper ?? 0.25;
   const wrV48DiffSchoolDisc = inputs.wrV48DiffSchoolDisc ?? 0.45;
@@ -1833,6 +1837,7 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
     wrRelCastZ?: number;
     wrQualityGate?: number;
     wrSupportAdjZ?: number;
+    wrTaperDir?: 'up' | 'down' | 'none';
   };
 
   const allByTeamPos = new Map<string, Partial<Record<EnginePositionGroup, InternalPlayer[]>>>();
@@ -2079,17 +2084,28 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
         }
       }
 
-      // v4.8: Full-season WR breakout taper — once WR logs >= 45 cur FBS-weighted rec, cap decayed prior vol <= taper * curWrVol
+      // v4.8/v4.8b: Full-season WR breakout taper — once WR logs >= 45 cur FBS-weighted rec, cap decayed prior vol <= taper * curWrVol
+      // v4.8b: upward-only (`curProdZ > priorProdZ`) so down / bad-QB years keep multi-year stickiness!
       let wrBaseVol = wVol, wrBaseProdSum = curWrBaseProd + priorDecWrBaseProd, wrApSum = curWrApSum + priorDecWrApSum;
+      let wrTaperDir: 'up' | 'down' | 'none' = 'none';
       if (pos === 'WR' && wrV48Enabled && throughWeek > 0 && curFbsRec >= 45 && curWrVol > 0 && priorDecWrVol > 0) {
+        const curWrProdMean = curWrProd / curWrVol;
+        const priorWrProdMean = priorDecWrProd / priorDecWrVol;
+        const isUpwardBreakout = curWrProdMean > priorWrProdMean;
+        const shouldTaper = !wrV48bEnabled || isUpwardBreakout;
         const maxPriorV = wrV48BreakoutTaper * curWrVol;
         const taperScale = priorDecWrVol > maxPriorV ? maxPriorV / priorDecWrVol : 1.0;
         if (taperScale < 1.0) {
-          wVol = curWrVol + priorDecWrVol * taperScale;
-          wProd = curWrProd + priorDecWrProd * taperScale;
-          wrBaseVol = wVol;
-          wrBaseProdSum = curWrBaseProd + priorDecWrBaseProd * taperScale;
-          wrApSum = curWrApSum + priorDecWrApSum * taperScale;
+          if (shouldTaper) {
+            wrTaperDir = 'up';
+            wVol = curWrVol + priorDecWrVol * taperScale;
+            wProd = curWrProd + priorDecWrProd * taperScale;
+            wrBaseVol = wVol;
+            wrBaseProdSum = curWrBaseProd + priorDecWrBaseProd * taperScale;
+            wrApSum = curWrApSum + priorDecWrApSum * taperScale;
+          } else {
+            wrTaperDir = 'down';
+          }
         }
       }
 
@@ -2333,6 +2349,7 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
         curFbsRec: pos === 'WR' && wrV48Enabled ? curFbsRec : undefined,
         priorRec: pos === 'WR' && wrV48Enabled ? priorFbsRec : undefined,
         wrProdBaseZ, wrApBonusZ, wrYouthAdjZ,
+        wrTaperDir: pos === 'WR' && wrV48Enabled ? wrTaperDir : undefined,
         curOpponents, priorOpponents
       });
     }
@@ -2575,13 +2592,14 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
         let wrGate = 0;
         let wrAdjZ = 0;
         if (wr.prodZ !== null) {
-          if (ownWrCastZ > 0.50) {
+          if (!wrV48bEnabled && ownWrCastZ > 0.50) {
             wrAdjZ = -0.05 * Math.min(1.5, ownWrCastZ - 0.50);
-          } else if (castDeficit > 0 && absTaper > 0) {
+          } else if (ownWrCastZ < 0.50 && castDeficit > 0 && absTaper > 0) {
             wrGate = clamp((indivWrZ + 0.35) / 1.35, 0, 1);
             wrAdjZ = clamp(0.16 * castDeficit * absTaper * wrGate, 0, 0.18);
           }
         }
+        if (wrV48bEnabled) wrAdjZ = clamp(wrAdjZ, 0, 0.18);
         wr.wrOwnCastZ = round3(ownWrCastZ);
         wr.wrRelCastZ = round3(relWrCastZ);
         wr.wrQualityGate = round3(wrGate);
@@ -2814,7 +2832,8 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
           wrRelCastZ: pl.wrRelCastZ,
           wrQualityGate: pl.wrQualityGate,
           wrSupportAdjZ: pl.wrSupportAdjZ,
-          priorRec: pl.priorRec
+          priorRec: pl.priorRec,
+          wrTaperDir: pl.wrTaperDir
         });
       });
 

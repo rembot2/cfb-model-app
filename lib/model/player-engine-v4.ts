@@ -2518,7 +2518,9 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
         const tPenalty = (pos === 'QB' || (pos === 'RB' && rbV45Enabled) || (pos === 'WR' && wrV48Enabled) || (pos === 'TE' && teV49Enabled) || defUp)
           ? 0.22 * clamp(Math.max(0, rawShift), 0, 1.5)
           : (h.team !== team ? 0.22 * clamp(rawShift, -1.5, 1.5) : 0);
-        const useProdVal = (DEF_GROUPS.includes(pos) && !defUp && h.legacyDefProdZ !== undefined) ? h.legacyDefProdZ : h.prodZ;
+        const useProdVal = (DEF_GROUPS.includes(pos) && h.legacyDefProdZ !== undefined && (!defUp || (pos !== 'S' && h.pos === 'S')))
+          ? h.legacyDefProdZ
+          : h.prodZ;
         const hProd = clamp(useProdVal - tPenalty, -3, (pos === 'WR' && wrV48Enabled) ? 3.35 : (pos === 'TE' && teV49Enabled) ? 3.75 : 3.2);
         const isWrDiffSchool = pos === 'WR' && wrV48Enabled && h.season < targetSeason && h.team !== team;
         const isTeDiffSchool = pos === 'TE' && teV49Enabled && h.season < targetSeason && h.team !== team;

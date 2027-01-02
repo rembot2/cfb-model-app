@@ -619,6 +619,14 @@ async function main() {
     depthV5SameTierMult: getNumArg('--dv5-same', 0.85),
     depthV5UpTierMult: getNumArg('--dv5-up', 0.40)
   } : { enableDepthV5: false };
+  const dedupeV51Enabled = !process.argv.includes('--no-dedupe-v51');
+  const olV51Enabled = !process.argv.includes('--no-ol-v51');
+  const olV51Opts = {
+    enableDedupeV51: dedupeV51Enabled,
+    enableOlV51: olV51Enabled,
+    olV51EffMode: (process.argv.includes('--ol-eff') ? process.argv[process.argv.indexOf('--ol-eff') + 1] : 'v50') as 'v50' | 'balanced' | 'pass_plus',
+    olV51RosterW: getNumArg('--ol-rw', 0.50)
+  };
   const qbV47Opts = qbV47Enabled ? {
     enableQbV47: true,
     qbV47DiffSchoolDisc: getNumArg('--qb-disc', 0.45),
@@ -750,7 +758,8 @@ async function main() {
       ...qbV47Opts,
       ...wrV48Opts,
       ...teV49Opts,
-      ...depthV5Opts
+      ...depthV5Opts,
+      ...olV51Opts
     });
     engPreBySeason.set(s, engPre);
 
@@ -802,7 +811,8 @@ async function main() {
       ...qbV47Opts,
       ...wrV48Opts,
       ...teV49Opts,
-      ...depthV5Opts
+      ...depthV5Opts,
+      ...olV51Opts
     });
     engCurBySeason.set(s, engCur);
 
@@ -962,7 +972,8 @@ async function main() {
             ...qbV47Opts,
             ...wrV48Opts,
             ...teV49Opts,
-            ...depthV5Opts
+            ...depthV5Opts,
+            ...olV51Opts
           });
       engByWk.set(wk, engWk);
 

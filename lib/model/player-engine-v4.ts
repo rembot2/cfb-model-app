@@ -280,6 +280,16 @@ export type V4PlayerEngineInputs = {
   depthV5SameTierMult?: number;
   /** v5.0: G5/FCS -> P4 upward transfer workload multiplier inside preseason depthScore (default 0.50). */
   depthV5UpTierMult?: number;
+  /** v5.1 (Phase 15): deduplicate same-team/season scrape-artifact rows & strip ESPN/source tokens at ingestion. */
+  enableDedupeV51?: boolean;
+  /** v5.1 (Phase 15): OL true-talent overhaul (clamped bPri/olPrior, asymmetric tierShift, walk-on reset, pass+stuff+sack line eff). */
+  enableOlV51?: boolean;
+  /** v5.1: OL unit efficiency formula mode (default 'balanced' = 0.35R+0.25P+0.20L+0.20Sk). */
+  olV51EffMode?: 'v50' | 'balanced' | 'pass_plus';
+  /** v5.1: OL roster vs team-line-eff blend weight inside ratingsByTeam.OL (default 0.50). */
+  olV51RosterW?: number;
+  /** v5.1: optional OL depth weights override. */
+  olV51DepthWeights?: number[];
 };
 
 export type V4PlayerEngineResult = {
@@ -361,15 +371,120 @@ function zToDisplayRating(z: number): number {
   return round2(clamp(compressed, 55, 98.9));
 }
 
+const SCRAPE_ARTIFACT_RE = /\b(espn|247sports|247|rivals|on3|tbd|ncaa)\b/gi;
+const LEADING_SUFFIX_RE = /^(jr\.?|sr\.?|iii|ii|iv|v)\s+(.+)$/i;
+
+function cleanPlayerDisplayName(name: unknown): string {
+  let s = String(name || '').replace(SCRAPE_ARTIFACT_RE, ' ').replace(/\s+/g, ' ').trim();
+  const leadMatch = s.match(LEADING_SUFFIX_RE);
+  if (leadMatch) {
+    const rawSuf = leadMatch[1];
+    const normSuf = /^(iii|ii|iv|v)$/i.test(rawSuf) ? rawSuf.toUpperCase() : rawSuf.replace(/\.$/, '') + '.';
+    const body = leadMatch[2].trim();
+    if (body.includes(' ')) s = `${body} ${normSuf}`;
+  }
+  return s.replace(/\s+/g, ' ').trim();
+}
+
 function normName(name: unknown): string {
   return String(name || '')
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
     .toLowerCase()
+    .replace(SCRAPE_ARTIFACT_RE, ' ')
     .replace(/\b(jr|sr|ii|iii|iv|v)\b/g, '')
     .replace(/[^a-z0-9\s]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
+}
+
+function dedupeRosterRows(rows: V4RosterPlayer[]): { roster: V4RosterPlayer[]; idAliases: Map<string, string>; mergedCount: number; samples: string[] } {
+  const groups = new Map<string, V4RosterPlayer[]>();
+  const passthrough: V4RosterPlayer[] = [];
+  for (const p of rows) {
+    const nk = normName(p.name);
+    if (!nk || !p.team) {
+      passthrough.push(p);
+      continue;
+    }
+    const k = `${p.team}|${nk}`;
+    let g = groups.get(k);
+    if (!g) { g = []; groups.set(k, g); }
+    g.push(p);
+  }
+  const out: V4RosterPlayer[] = [...passthrough];
+  const idAliases = new Map<string, string>();
+  let mergedCount = 0;
+  const samples: string[] = [];
+
+  const scoreCandidate = (p: V4RosterPlayer): number => {
+    let sc = 0;
+    if (p.position && String(p.position).trim()) sc += 100;
+    if (p.recruit_ids && p.recruit_ids.length) sc += 25;
+    if (p.year != null && p.year > 0) sc += 10;
+    if (p.weight != null && p.weight > 0) sc += 10;
+    if (p.home_state && String(p.home_state).trim()) sc += 5;
+    const rawName = String(p.name || '');
+    if (!SCRAPE_ARTIFACT_RE.test(rawName)) sc += 5;
+    SCRAPE_ARTIFACT_RE.lastIndex = 0;
+    if (!LEADING_SUFFIX_RE.test(rawName)) sc += 3;
+    const idNum = Number(p.cfbd_id);
+    // Prefer older/real lower numeric ESPN athlete IDs over newly generated stub duplicates
+    if (Number.isFinite(idNum) && idNum > 0) sc += Math.max(0, 10 - idNum / 1_000_000);
+    return sc;
+  };
+
+  for (const list of groups.values()) {
+    if (list.length === 1) {
+      const p = list[0];
+      const cleaned = cleanPlayerDisplayName(p.name);
+      if (cleaned && cleaned !== p.name) {
+        if (samples.length < 20) samples.push(`clean "${p.name}" -> "${cleaned}" (${p.team})`);
+        out.push({ ...p, name: cleaned });
+      } else {
+        out.push(p);
+      }
+      continue;
+    }
+    const sorted = list.slice().sort((a, b) => scoreCandidate(b) - scoreCandidate(a));
+    const best = sorted[0];
+    const cleanBest = cleanPlayerDisplayName(best.name) || best.name;
+    const mergedRecIds = new Set<string>(best.recruit_ids || []);
+    let pos = best.position || '';
+    let yr = best.year;
+    let wt = best.weight;
+    let ht = best.height;
+    let hs = best.home_state;
+    let cid = best.cfbd_id;
+
+    for (let i = 1; i < sorted.length; i++) {
+      const dup = sorted[i];
+      mergedCount++;
+      if (!pos && dup.position) pos = dup.position;
+      if (yr == null && dup.year != null) yr = dup.year;
+      if (wt == null && dup.weight != null) wt = dup.weight;
+      if (ht == null && dup.height != null) ht = dup.height;
+      if (!hs && dup.home_state) hs = dup.home_state;
+      for (const rid of dup.recruit_ids || []) mergedRecIds.add(String(rid));
+      if (dup.cfbd_id && dup.cfbd_id !== '0') {
+        if (!cid || cid === '0') cid = dup.cfbd_id;
+        else if (dup.cfbd_id !== cid) idAliases.set(`${best.team}|${dup.cfbd_id}`, cid);
+      }
+      if (samples.length < 20) samples.push(`merge "${dup.name}"(${dup.cfbd_id}) -> "${cleanBest}"(${cid}) [${best.team}]`);
+    }
+    out.push({
+      ...best,
+      name: cleanBest,
+      cfbd_id: cid,
+      position: pos,
+      year: yr,
+      weight: wt,
+      height: ht,
+      home_state: hs,
+      recruit_ids: [...mergedRecIds]
+    });
+  }
+  return { roster: out, idAliases, mergedCount, samples };
 }
 
 function normState(s: unknown): string {
@@ -760,8 +875,8 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
   const {
     season: targetSeason,
     throughWeek,
-    roster,
-    priorRosters = {},
+    roster: rawRosterInput,
+    priorRosters: rawPriorRosters = {},
     recruits,
     weeklyBySeason,
     teamSeasonStats = [],
@@ -770,6 +885,29 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
     currentSeasonContext,
     fbsTeams
   } = inputs;
+
+  // v5.1 (Phase 15): Ingestion-time duplicate-player & scrape-artifact cleanup (zero cache mutation)
+  const dedupeV51Enabled = Boolean(inputs.enableDedupeV51);
+  const olV51Enabled = Boolean(inputs.enableOlV51);
+  const olV51EffMode = inputs.olV51EffMode ?? 'v50';
+  const olV51RosterW = clamp(inputs.olV51RosterW ?? 0.50, 0.20, 0.80);
+  const olDepthW = (olV51Enabled && inputs.olV51DepthWeights) ? inputs.olV51DepthWeights : ENGINE_DEPTH_WEIGHTS.OL;
+
+  const idAliasBySeason = new Map<number, Map<string, string>>();
+  const dedupedTarget = dedupeV51Enabled ? dedupeRosterRows(rawRosterInput) : null;
+  const roster = dedupedTarget ? dedupedTarget.roster : rawRosterInput;
+  if (dedupedTarget) idAliasBySeason.set(targetSeason, dedupedTarget.idAliases);
+  const priorRosters: Record<number, V4RosterPlayer[]> = {};
+  if (dedupeV51Enabled) {
+    for (const [ys, rl] of Object.entries(rawPriorRosters)) {
+      const y = Number(ys);
+      const res = dedupeRosterRows(rl || []);
+      priorRosters[y] = res.roster;
+      idAliasBySeason.set(y, res.idAliases);
+    }
+  } else {
+    Object.assign(priorRosters, rawPriorRosters);
+  }
 
   const minSeason = Math.max(2021, targetSeason - 3);
   const maxPrior = targetSeason - 1;
@@ -1024,12 +1162,15 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
       if (r.rush_car > 0) tRc.set(r.team, (tRc.get(r.team) || 0) + r.rush_car);
       if (r.rush_yds > 0) tRy.set(r.team, (tRy.get(r.team) || 0) + r.rush_yds);
 
-      const idClean = r.cfbd_id && r.cfbd_id !== '0' ? r.cfbd_id : null;
+      const rawIdClean = r.cfbd_id && r.cfbd_id !== '0' ? r.cfbd_id : null;
+      const aliasMap = dedupeV51Enabled ? idAliasBySeason.get(s) : undefined;
+      const idClean = (rawIdClean && aliasMap?.get(`${r.team}|${rawIdClean}`)) || rawIdClean;
       const nk = normName(r.name);
       let agg = (idClean && mapById.get(`${r.team}|${idClean}`)) || (nk && mapByName.get(`${r.team}|${nk}`)) || undefined;
       if (!agg) {
         const key = idClean ? `${r.team}|id:${idClean}` : `${r.team}|n:${nk}`;
-        agg = makeAgg(s, r.team, idClean, r.name);
+        const dispName = dedupeV51Enabled ? (cleanPlayerDisplayName(r.name) || r.name) : r.name;
+        agg = makeAgg(s, r.team, idClean, dispName);
         map.set(key, agg);
         if (idClean) mapById.set(`${r.team}|${idClean}`, agg);
         if (nk) mapByName.set(`${r.team}|${nk}`, agg);
@@ -2032,19 +2173,34 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
   };
   const olLineYdsZ = zFromTeamFn(t => prevCtx?.advByTeam.get(t)?.off_line_yards ?? null);
   const olPwrZ = zFromTeamFn(t => prevCtx?.advByTeam.get(t)?.off_power_success ?? null);
+  const olStuffZ = zFromTeamFn(t => prevCtx?.advByTeam.get(t)?.off_stuff_rate ?? null, true);
   const olSackZ = zFromTeamFn(t => {
     const ts = teamStatsMap.get(`${maxPrior}|${t}`);
     if (!ts || ts.sacksAllowed == null || ts.passAttempts <= 0) return null;
     return ts.sacksAllowed / (ts.passAttempts + ts.sacksAllowed);
   }, true);
+  const olUnitEffZLegacy: Record<string, number> = {};
   const olUnitEffZ: Record<string, number> = {};
   for (const t of teams) {
     const priorRush = prevCtx?.ridgeRushOffZ[t] ?? 0;
+    const priorPass = prevCtx?.ridgePassOffZ?.[t] ?? 0;
     const curRush = currentSeasonContext?.ridgeRushOffZ?.[t];
+    const curPass = currentSeasonContext?.ridgePassOffZ?.[t];
+    const wCurOl = clamp(throughWeek / 10, 0, 0.7);
     const rushEff = throughWeek > 0 && curRush !== undefined
-      ? clamp((throughWeek / 10), 0, 0.7) * curRush + (1 - clamp((throughWeek / 10), 0, 0.7)) * priorRush
+      ? wCurOl * curRush + (1 - wCurOl) * priorRush
       : priorRush;
-    olUnitEffZ[t] = 0.45 * rushEff + 0.25 * olLineYdsZ[t] + 0.15 * olPwrZ[t] + 0.15 * olSackZ[t];
+    const passEff = throughWeek > 0 && curPass !== undefined
+      ? wCurOl * curPass + (1 - wCurOl) * priorPass
+      : priorPass;
+    olUnitEffZLegacy[t] = 0.45 * rushEff + 0.25 * olLineYdsZ[t] + 0.15 * olPwrZ[t] + 0.15 * olSackZ[t];
+    if (!olV51Enabled || olV51EffMode === 'v50') {
+      olUnitEffZ[t] = olUnitEffZLegacy[t];
+    } else if (olV51EffMode === 'pass_plus') {
+      olUnitEffZ[t] = 0.30 * rushEff + 0.20 * passEff + 0.15 * olLineYdsZ[t] + 0.10 * olPwrZ[t] + 0.10 * olStuffZ[t] + 0.15 * olSackZ[t];
+    } else {
+      olUnitEffZ[t] = 0.35 * rushEff + 0.25 * passEff + 0.20 * olLineYdsZ[t] + 0.20 * olSackZ[t];
+    }
   }
 
   // 7. Combine multi-season history for each rostered player on targetSeason
@@ -2123,6 +2279,10 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
     teSupportAdjZ?: number;
     teDiffSchoolDisc?: number;
     teTaperDir?: 'up' | 'down' | 'none';
+    // v5.1 isolation fields so OL/DEF upgrades never drift locked QB/RB/WR/TE Step 7b cast adjustments
+    legacyPriorZ?: number;
+    legacyPlayerZ?: number;
+    legacyDepthScore?: number;
   };
 
   const allByTeamPos = new Map<string, Partial<Record<EnginePositionGroup, InternalPlayer[]>>>();
@@ -2161,10 +2321,6 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
       if (pos === 'OL') {
         const yrsOnTeam = (p.cfbd_id ? rosterYearsByTeamId.get(`${team}|${p.cfbd_id}`) : undefined) ?? rosterYearsByTeamName.get(`${team}|${nk}`) ?? 0;
         const retSameTeam = Boolean((p.cfbd_id && prevOlIdsByTeam.get(team)?.has(p.cfbd_id)) || prevOlNamesByTeam.get(team)?.has(nk));
-        let olPrior = rec.basePriorZ;
-        if (isTransfer && prevTeam && olUnitEffZ[prevTeam] !== undefined) {
-          olPrior = 0.65 * clamp(olUnitEffZ[prevTeam] - 0.25 * clamp(getTierShift(prevTeam, team), -1.5, 1.5), -2.5, 2.5) + 0.35 * rec.basePriorZ;
-        }
         const maturity = olMaturityBump(yr);
         const contBoost = retSameTeam ? 0.35 : yrsOnTeam >= 1 ? 0.20 : 0;
         let olXferBoost = 0;
@@ -2174,13 +2330,40 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
             ? (yr >= 4 ? 0.25 : yr === 3 ? 0.18 : 0.08)
             : (yr >= 4 ? 0.12 : yr === 3 ? 0.06 : 0.00);
         }
+        // Locked v5.0 OL prior/score kept solely for Step 7b non-OL cast isolation (0.000000 drift!)
+        let olPriorLeg = rec.basePriorZ;
+        if (isTransfer && prevTeam && olUnitEffZLegacy[prevTeam] !== undefined) {
+          olPriorLeg = 0.65 * clamp(olUnitEffZLegacy[prevTeam] - 0.25 * clamp(getTierShift(prevTeam, team), -1.5, 1.5), -2.5, 2.5) + 0.35 * rec.basePriorZ;
+        }
+        const olScoreLeg = olPriorLeg + maturity + contBoost;
+
+        const rawBasePrior = olV51Enabled ? clamp(rec.basePriorZ, -1.00, 1.25) : rec.basePriorZ;
+        let olPrior = rawBasePrior;
+        if (isTransfer && prevTeam && olUnitEffZ[prevTeam] !== undefined) {
+          if (olV51Enabled) {
+            const upShift = Math.max(0, clamp(getTierShift(prevTeam, team), 0, 1.5));
+            olPrior = clamp(0.65 * clamp(olUnitEffZ[prevTeam] - 0.25 * upShift, -1.5, 1.5) + 0.35 * rawBasePrior, -1.00, 1.25);
+          } else {
+            olPrior = olPriorLeg;
+          }
+        }
+        // v5.1: Two-stage walk-on / unranked OL prior reset for proven returning linemen
+        if (olV51Enabled && olPrior < 0) {
+          const teamLineAnchor = clamp(0.45 * (olUnitEffZ[team] ?? 0), -0.35, 0.75);
+          if (retSameTeam && yrsOnTeam >= 2) {
+            olPrior = clamp(Math.max(olPrior, teamLineAnchor), -0.35, 1.25);
+          } else if (retSameTeam && yrsOnTeam >= 1) {
+            olPrior = Math.max(olPrior, -0.45);
+          }
+        }
         const olScore = olPrior + maturity + contBoost;
         byPos.get('OL')!.push({
           roster: p, pos: 'OL', subPos: null, year: yr, priorZ: round3(olPrior), prodZ: null,
           playerZ: round3(olScore), careerVol: yrsOnTeam * 30, curGp: tG, teamGames: tG,
           estSnapsPg: 0, depthScore: olScore + olXferBoost, isTransfer, prevTeam: isTransfer ? prevTeam : null,
           injuryLimited: false, priorStarter: retSameTeam && yr >= 2,
-          curPassAtt: 0, curAdjRushAtt: 0, priorPassAtt: 0, nonSackPassZ: 0
+          curPassAtt: 0, curAdjRushAtt: 0, priorPassAtt: 0, nonSackPassZ: 0,
+          legacyPriorZ: round3(olPriorLeg), legacyPlayerZ: round3(olScoreLeg), legacyDepthScore: olScoreLeg + olXferBoost
         });
         continue;
       }
@@ -2891,7 +3074,7 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
       list.sort((a, b) => b.depthScore - a.depthScore || b.playerZ - a.playerZ);
       allByTeamPos.get(team)![pos] = list;
 
-      const weights = ENGINE_DEPTH_WEIGHTS[pos];
+      const weights = pos === 'OL' ? olDepthW : ENGINE_DEPTH_WEIGHTS[pos];
       const top = list.slice(0, weights.length);
       if (!top.length) {
         unitRosterRaw.get(team)![pos] = isServiceAcademy(team) ? 0 : UNRANKED_PRIOR_Z;
@@ -2914,7 +3097,7 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
     const vals: number[] = [];
     for (const t of teams) {
       const list = allByTeamPos.get(t)?.[pos] || [];
-      const w = ENGINE_DEPTH_WEIGHTS[pos];
+      const w = pos === 'OL' ? olDepthW : ENGINE_DEPTH_WEIGHTS[pos];
       const top = list.slice(0, w.length);
       let ws = 0, sw = 0;
       for (let i = 0; i < top.length; i++) { ws += top[i].priorZ * w[i]; sw += w[i]; }
@@ -2927,11 +3110,39 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
     for (const t of teams) stdUnitPrior[pos][t] = (unitPriorRaw[pos][t] - m) / s;
   }
 
+  // Locked v5.0 OL unit prior & roster z solely for Step 7b non-OL cast isolation (guarantees 0.000000 drift!)
+  const lockedStdPreOl: Record<string, number> = {};
+  const lockedStdRosterOl: Record<string, number> = {};
+  {
+    const wLegOl = ENGINE_DEPTH_WEIGHTS.OL;
+    const pVals: number[] = [];
+    const rVals: number[] = [];
+    for (const t of teams) {
+      const list = (allByTeamPos.get(t)?.OL || []).slice().sort((a, b) => (b.legacyDepthScore ?? b.depthScore) - (a.legacyDepthScore ?? a.depthScore) || (b.legacyPlayerZ ?? b.playerZ) - (a.legacyPlayerZ ?? a.playerZ));
+      const top = list.slice(0, wLegOl.length);
+      let wsP = 0, wsR = 0, sw = 0;
+      for (let i = 0; i < top.length; i++) {
+        wsP += (top[i].legacyPriorZ ?? top[i].priorZ) * wLegOl[i];
+        wsR += (top[i].legacyPlayerZ ?? top[i].playerZ) * wLegOl[i];
+        sw += wLegOl[i];
+      }
+      const defV = isServiceAcademy(t) ? 0 : UNRANKED_PRIOR_Z;
+      pVals.push(sw > 0 ? wsP / sw : defV);
+      rVals.push(sw > 0 ? wsR / sw : defV);
+    }
+    const pm = mean(pVals), ps = stdDev(pVals);
+    const rm = mean(rVals), rs = stdDev(rVals);
+    teams.forEach((t, i) => {
+      lockedStdPreOl[t] = (pVals[i] - pm) / ps;
+      lockedStdRosterOl[t] = (rVals[i] - rm) / rs;
+    });
+  }
+
   // Overall opponent roster talent prior (offense + defense combined, excluding QB to break circularity)
   const overallRosterTalentZ: Record<string, number> = {};
   {
     const rawComp = teams.map(t => {
-      const offP = 0.40 * stdUnitPrior.OL[t] + 0.35 * stdUnitPrior.WR[t] + 0.15 * stdUnitPrior.RB[t] + 0.10 * stdUnitPrior.TE[t];
+      const offP = 0.40 * lockedStdPreOl[t] + 0.35 * stdUnitPrior.WR[t] + 0.15 * stdUnitPrior.RB[t] + 0.10 * stdUnitPrior.TE[t];
       const defP = 0.35 * stdUnitPrior.DL[t] + 0.25 * stdUnitPrior.LB[t] + 0.25 * stdUnitPrior.CB[t] + 0.15 * stdUnitPrior.S[t];
       return 0.50 * offP + 0.50 * defP;
     });
@@ -2965,12 +3176,12 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
   const rbTeamPassOffByTeam: Record<string, number> = {};
   for (const t of teams) {
     // Pure non-QB offensive cast, anchored 70% to preseason roster talent to break QB -> WR/OL circularity
-    const preOlZ = stdUnitPrior.OL[t] ?? 0;
+    const preOlZ = lockedStdPreOl[t] ?? 0;
     const preWrZ = stdUnitPrior.WR[t] ?? 0;
     const preTeRbZ = 0.50 * (stdUnitPrior.TE[t] ?? 0) + 0.50 * (stdUnitPrior.RB[t] ?? 0);
     const preseasonOffCastZ = 0.50 * preOlZ + 0.35 * preWrZ + 0.15 * preTeRbZ;
 
-    const curOlZ = 0.50 * (stdRosterUnitPre.OL[t] ?? 0) + 0.50 * (olUnitEffZ[t] ?? 0);
+    const curOlZ = 0.50 * (lockedStdRosterOl[t] ?? 0) + 0.50 * (olUnitEffZLegacy[t] ?? 0);
     const curWrZ = stdRosterUnitPre.WR[t] ?? 0;
     const curTeRbZ = 0.50 * (stdRosterUnitPre.TE[t] ?? 0) + 0.50 * (stdRosterUnitPre.RB[t] ?? 0);
     const currentOffCastZ = 0.50 * curOlZ + 0.35 * curWrZ + 0.15 * curTeRbZ;
@@ -3118,7 +3329,7 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
         const avgOppOffCastZ = (wrV48cEnabled && opps.length)
           ? mean(opps.map(o => {
               const oQb = stdUnitPrior.QB[o] ?? 0;
-              const oOl = stdUnitPrior.OL[o] ?? 0;
+              const oOl = lockedStdPreOl[o] ?? 0;
               const oCz = offCoachVotZByTeam[o] ?? 0;
               return hasCoachVot ? (0.55 * oQb + 0.25 * oOl + 0.20 * oCz) : (0.68 * oQb + 0.32 * oOl);
             }))
@@ -3175,7 +3386,7 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
         const avgOppOffCastZ = opps.length
           ? mean(opps.map(o => {
               const oQb = stdUnitPrior.QB[o] ?? 0;
-              const oOl = stdUnitPrior.OL[o] ?? 0;
+              const oOl = lockedStdPreOl[o] ?? 0;
               const oCz = offCoachVotZByTeam[o] ?? 0;
               return hasCoachVot ? (0.55 * oQb + 0.25 * oOl + 0.20 * oCz) : (0.68 * oQb + 0.32 * oOl);
             }))
@@ -3219,7 +3430,7 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
   for (const pos of ALL_GROUPS) {
     teams.forEach(t => {
       const z = pos === 'OL'
-        ? 0.50 * stdRosterUnit.OL[t] + 0.50 * (olUnitEffZ[t] ?? 0)
+        ? olV51RosterW * stdRosterUnit.OL[t] + (1 - olV51RosterW) * (olUnitEffZ[t] ?? 0)
         : stdRosterUnit[pos][t];
       ratingsByTeam[t][pos] = round2(clamp(UNIT_RATING_MEAN + z * ON3_EMPIRICAL_POS_STD[pos], 45, 99));
     });

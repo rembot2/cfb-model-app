@@ -591,11 +591,12 @@ async function main() {
   const wrV48Enabled = !process.argv.includes('--no-wr-v48');
   const wrV48Opts = wrV48Enabled ? {
     enableWrV48: true,
+    enableWrV48b: !process.argv.includes('--legacy-wr-v48'),
     wrV48KPrior: getNumArg('--wr-kprior', 40),
     wrV48BreakoutTaper: getNumArg('--wr-taper', 0.25),
     wrV48DiffSchoolDisc: getNumArg('--wr-disc', 0.45)
   } : { enableWrV48: false };
-  const wrAlphaArg = wrV48Enabled ? getNumArg('--wr-alpha', 0.85) : 1.0;
+  const wrAlphaArg = wrV48Enabled ? getNumArg('--wr-alpha', 1.00) : 1.0;
   const qbV47Opts = qbV47Enabled ? {
     enableQbV47: true,
     qbV47DiffSchoolDisc: getNumArg('--qb-disc', 0.45),
@@ -1160,7 +1161,7 @@ async function main() {
     console.log(`${lbl.padEnd(28)} | n=${String(list.length).padStart(4)} pick=${(c / (c + w) * 100).toFixed(2)}% mae=${mae.toFixed(2)} atsClose=${vW}-${vL}-${vP} (${(vW / Math.max(1, vW + vL) * 100).toFixed(2)}%) atsOpen=${oW}-${oL}-${oP} (${(oW / Math.max(1, oW + oL) * 100).toFixed(2)}%)`);
     return mae;
   };
-  console.log(`\n=== GATE 2 PARITY CHECK (qbV47=${qbV47Enabled ? `ON kP=${qbV47Opts.qbV47KPrior}` : 'OFF'} wrV48=${wrV48Enabled ? `ON wa=${wrAlphaArg} kP=${wrV48Opts.wrV48KPrior} tap=${wrV48Opts.wrV48BreakoutTaper}` : 'OFF'}) ===`);
+  console.log(`\n=== GATE 2 PARITY CHECK (qbV47=${qbV47Enabled ? `ON kP=${qbV47Opts.qbV47KPrior}` : 'OFF'} wrV48=${wrV48Enabled ? `ON v48b=${wrV48Opts.enableWrV48b} wa=${wrAlphaArg} kP=${wrV48Opts.wrV48KPrior} tap=${wrV48Opts.wrV48BreakoutTaper}` : 'OFF'}) ===`);
   reportSlice('2022–2025 Weekly v4', backtestEvalRecords.filter((r) => r.season <= 2025));
   reportSlice('2026 OOS Weekly v4', backtestEvalRecords.filter((r) => r.season === 2026));
   reportSlice('2026 OOS Wks 1–4', backtestEvalRecords.filter((r) => r.season === 2026 && r.week <= 4));

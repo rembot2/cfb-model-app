@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getPublicSupabase } from '@/lib/db/client';
 import { DEFAULT_CALIBRATION, DEFAULT_WEIGHTS, calculateMatchupAdvantages, formatModelSpread, predictGame } from '@/lib/model/predict';
 import { buildMlFeaturesFromRatings, predictMlGame } from '@/lib/model/ml-predict';
+import { fromDisplayToModelTeamRating } from '@/lib/model/team-display-scale';
 import { isServiceAcademy } from '@/lib/model/coach-vot';
 import { roundToHalf } from '@/lib/model/math';
 import { projectMatchupScore, type TeamSeasonScoring } from '@/lib/model/score-projection';
@@ -83,6 +84,7 @@ export async function POST(request: NextRequest) {
     if (coachesResult.error) throw coachesResult.error;
     if (mlResult.error) throw mlResult.error;
 
+    const rawRatingRows = new Map((ratingsResult.data ?? []).map(row => [String(row.team), mapDisplayRating(row)]));
     const ratings = new Map((ratingsResult.data ?? []).map(row => [String(row.team), mapRating(row)]));
     const ratingA = ratings.get(teamA);
     const ratingB = ratings.get(teamB);
@@ -226,8 +228,8 @@ export async function POST(request: NextRequest) {
           : null
       },
       ratings: {
-        [teamA]: ratingA,
-        [teamB]: ratingB
+        [teamA]: rawRatingRows.get(teamA) ?? ratingA,
+        [teamB]: rawRatingRows.get(teamB) ?? ratingB
       },
       formula: config
     });
@@ -236,7 +238,7 @@ export async function POST(request: NextRequest) {
   }
 }
 
-function mapRating(row: Record<string, unknown>): Rating {
+function mapDisplayRating(row: Record<string, unknown>): Rating {
   return {
     team: String(row.team),
     composite: numberOrDefault(row.composite, 75),
@@ -246,6 +248,30 @@ function mapRating(row: Record<string, unknown>): Rating {
     passOff: numberOrDefault(row.pass_off_rating, numberOrDefault(row.off_rating, 75)),
     rushDef: numberOrDefault(row.rush_def_rating, numberOrDefault(row.def_rating, 75)),
     passDef: numberOrDefault(row.pass_def_rating, numberOrDefault(row.def_rating, 75)),
+    passRate: numberOrDefault(row.pass_rate, numberOrDefault(row.passRate, 0.5)),
+    games: numberOrDefault(row.games, 0)
+  };
+}
+
+function mapRating(row: Record<string, unknown>): Rating {
+  const dispComp = numberOrDefault(row.composite, 75);
+  const dispOff = numberOrDefault(row.off_rating, 75);
+  const dispDef = numberOrDefault(row.def_rating, 75);
+  const dispRO = row.rush_off_rating != null ? numberOrDefault(row.rush_off_rating, 75) : null;
+  const dispPO = row.pass_off_rating != null ? numberOrDefault(row.pass_off_rating, 75) : null;
+  const dispRD = row.rush_def_rating != null ? numberOrDefault(row.rush_def_rating, 75) : null;
+  const dispPD = row.pass_def_rating != null ? numberOrDefault(row.pass_def_rating, 75) : null;
+  const offModel = fromDisplayToModelTeamRating(dispOff, 'offDef');
+  const defModel = fromDisplayToModelTeamRating(dispDef, 'offDef');
+  return {
+    team: String(row.team),
+    composite: fromDisplayToModelTeamRating(dispComp, 'composite'),
+    offRating: offModel,
+    defRating: defModel,
+    rushOff: dispRO != null ? fromDisplayToModelTeamRating(dispRO, 'sub') : offModel,
+    passOff: dispPO != null ? fromDisplayToModelTeamRating(dispPO, 'sub') : offModel,
+    rushDef: dispRD != null ? fromDisplayToModelTeamRating(dispRD, 'sub') : defModel,
+    passDef: dispPD != null ? fromDisplayToModelTeamRating(dispPD, 'sub') : defModel,
     passRate: numberOrDefault(row.pass_rate, numberOrDefault(row.passRate, 0.5)),
     games: numberOrDefault(row.games, 0)
   };

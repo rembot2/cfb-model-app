@@ -309,10 +309,14 @@ export function calculateTeamRatings(
       : coachActive
         ? DEVELOPMENT_SCORE[coach.developmentRating] * coachInfluence.developmentBoost
         : 0;
-    const rushOff = clampRating(rushOffBase + offenseCoachBoost);
-    const passOff = clampRating(passOffBase + offenseCoachBoost);
-    const rushDef = clampRating(rushDefBase + defenseCoachBoost);
-    const passDef = clampRating(passDefBase + defenseCoachBoost);
+    const rawRushOff = rushOffBase + offenseCoachBoost;
+    const rawPassOff = passOffBase + offenseCoachBoost;
+    const rawRushDef = rushDefBase + defenseCoachBoost;
+    const rawPassDef = passDefBase + defenseCoachBoost;
+    const rushOff = clampRating(rawRushOff);
+    const passOff = clampRating(rawPassOff);
+    const rushDef = clampRating(rawRushDef);
+    const passDef = clampRating(rawPassDef);
     const schemePassRate = normalizeRate(rawRatings[team].passRate);
 
     // Overall offense/defense blend: 50% PPA + 30% Success Rate + 20% Pts/Drive
@@ -351,8 +355,11 @@ export function calculateTeamRatings(
       ? getPreseasonRpAdjustment(defRatingRaw, defRpData)
       : 0
 
-    const offRating = clampRating(offRatingRaw + offRpAdj);
-    const defRating = clampRating(defRatingRaw + defRpAdj);
+    const rawOffRating = offRatingRaw + offRpAdj;
+    const rawDefRating = defRatingRaw + defRpAdj;
+    const rawComposite = (rawOffRating + rawDefRating) / 2 + developmentBoost;
+    const offRating = clampRating(rawOffRating);
+    const defRating = clampRating(rawDefRating);
     const composite = clampRating((offRating + defRating) / 2 + developmentBoost);
 
     return {
@@ -364,6 +371,13 @@ export function calculateTeamRatings(
       passOff,
       rushDef,
       passDef,
+      rawComposite,
+      rawOffRating,
+      rawDefRating,
+      rawRushOff,
+      rawPassOff,
+      rawRushDef,
+      rawPassDef,
       qbRating: positionRatings?.QB ?? null,
       rbRating: positionRatings?.RB ?? null,
       wrRating: positionRatings?.WR ?? null,

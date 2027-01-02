@@ -20,6 +20,14 @@ export type Rating = {
   pRating?: number | null;
   passRate?: number | null;
   games?: number | null;
+  /** Unclamped underlying ratings (prior to 0–100 clampRating) for trimmed linear display scaling. */
+  rawComposite?: number;
+  rawOffRating?: number;
+  rawDefRating?: number;
+  rawRushOff?: number;
+  rawPassOff?: number;
+  rawRushDef?: number;
+  rawPassDef?: number;
 };
 
 export type ModelWeights = {

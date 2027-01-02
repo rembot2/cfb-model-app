@@ -592,6 +592,9 @@ async function main() {
   const wrV48Opts = wrV48Enabled ? {
     enableWrV48: true,
     enableWrV48b: !process.argv.includes('--legacy-wr-v48'),
+    enableWrV48c: !process.argv.includes('--legacy-wr-v48b'),
+    wrV48cDbWeight: getNumArg('--wr-dbw', 0.00),
+    wrV48cVolSwap: process.argv.includes('--wr-vol-swap'),
     wrV48KPrior: getNumArg('--wr-kprior', 40),
     wrV48BreakoutTaper: getNumArg('--wr-taper', 0.25),
     wrV48DiffSchoolDisc: getNumArg('--wr-disc', 0.45)

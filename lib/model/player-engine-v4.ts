@@ -152,12 +152,15 @@ export type V4PlayerDepthRecord = {
   wrProdBaseZ?: number;
   wrApBonusZ?: number;
   wrYouthAdjZ?: number;
+  wrWorkValBonusZ?: number;
+  wrOppDbTalentZ?: number;
   wrOwnCastZ?: number;
   wrRelCastZ?: number;
   wrQualityGate?: number;
   wrSupportAdjZ?: number;
   priorRec?: number;
   wrTaperDir?: 'up' | 'down' | 'none';
+  wrDiffSchoolDisc?: number;
 };
 
 export type V4PlayerEngineInputs = {
@@ -237,6 +240,12 @@ export type V4PlayerEngineInputs = {
   wrV48DiffSchoolDisc?: number;
   /** v4.8b: remove circular negative elite-cast tax (floor wrSupportAdjZ >= 0) & make breakoutTaper upward-only. */
   enableWrV48b?: boolean;
+  /** v4.8c: WR workhorse-volume bonus, drop YPR/explRate, CB+S secondary scaling, P4-to-P4 continuity, two-stage walk-on reset, +0.16z breakout credit. */
+  enableWrV48c?: boolean;
+  /** v4.8c: weight of preseason-anchored CB+S secondary talent inside wrOppDefZ (default 0.35; swept 0.25..0.45 on 2022–2025). */
+  wrV48cDbWeight?: number;
+  /** v4.8c-lite: optional light 0.06->0.09 volPg / 0.09->0.06 shrunkYpr swap (kept ONLY if 2022-25 wrUnit>=0.6229). */
+  wrV48cVolSwap?: boolean;
 };
 
 export type V4PlayerEngineResult = {
@@ -681,6 +690,8 @@ type SeasonScoredStat = {
   fbsRec?: number;
   wrBaseProdZ?: number;
   wrApBonusZ?: number;
+  wrWorkValBonusZ?: number;
+  wrOppDbTalentZ?: number;
 };
 
 export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V4PlayerEngineResult {
@@ -779,6 +790,14 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
     const cz = cc ? (confMeanRidgeZ.get(cc) ?? 0) : 0;
     return cz - pz;
   };
+  const P4_CONFS = new Set(['SEC', 'Big Ten', 'Big 12', 'ACC']);
+  const isP4Team = (tm: string, yr: number) => {
+    if (!tm) return false;
+    if (tm === 'Notre Dame') return true;
+    const c = confBySeasonTeam.get(`${yr}|${tm}`) ?? confBySeasonTeam.get(`${targetSeason}|${tm}`) ?? confBySeasonTeam.get(`${maxPrior}|${tm}`);
+    if (!c) return false;
+    return P4_CONFS.has(c) || (yr <= 2023 && c === 'Pac-12');
+  };
 
   // 3. Prior rosters metadata (years on roster, prior team for transfer detection, raw position)
   const earliestYrById = new Map<string, number>();
@@ -856,6 +875,9 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
   const qbV47KPrior = inputs.qbV47KPrior ?? 100;
   const wrV48Enabled = Boolean(inputs.enableWrV48);
   const wrV48bEnabled = wrV48Enabled && Boolean(inputs.enableWrV48b);
+  const wrV48cEnabled = wrV48bEnabled && Boolean(inputs.enableWrV48c);
+  const wrV48cDbWeight = clamp(inputs.wrV48cDbWeight ?? 0.35, 0, 0.70);
+  const wrV48cVolSwap = Boolean(inputs.wrV48cVolSwap);
   const wrV48KPrior = inputs.wrV48KPrior ?? 40;
   const wrV48BreakoutTaper = inputs.wrV48BreakoutTaper ?? 0.25;
   const wrV48DiffSchoolDisc = inputs.wrV48DiffSchoolDisc ?? 0.45;
@@ -1506,6 +1528,38 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
       const base = qual.length >= 10 ? qual : list;
 
       if (pos === 'WR' && wrV48Enabled) {
+        // v4.8c: strictly zero-leakage preseason-anchored CB+S secondary talent map for season s
+        // Uses ONLY season <= s roster DB recruits + season s-1 ridgePassDefZ (never reads season s WR or outcomes!)
+        const preDbTalentZ = new Map<string, number>();
+        if (wrV48cEnabled) {
+          const rListS = s === targetSeason ? roster : (priorRosters[s] || []);
+          const byTmDb = new Map<string, number[]>();
+          for (const rp of rListS) {
+            const pUpper = String(rp.position || '').toUpperCase().trim();
+            if (!['CB', 'S', 'SAF', 'SS', 'FS', 'DB'].includes(pUpper)) continue;
+            const recEntry = (rp.cfbd_id && recById.get(rp.cfbd_id)) ||
+              (rp.home_state ? recByNameState.get(`${normName(rp.name)}|${String(rp.home_state).toUpperCase().trim()}`) : undefined);
+            const rVal = recEntry && recEntry.year <= s ? (recEntry.rating - recMean) / recStd : -0.65;
+            if (!byTmDb.has(rp.team)) byTmDb.set(rp.team, []);
+            byTmDb.get(rp.team)!.push(rVal);
+          }
+          const rawDbTal = new Map<string, number>();
+          const prevCtxS = seasonContexts[s - 1];
+          const dbTeams = [...fbsForSeasonAll.size ? fbsForSeasonAll : new Set(byTmDb.keys())];
+          for (const tm of dbTeams) {
+            const vals = (byTmDb.get(tm) || []).sort((a, b) => b - a).slice(0, 6);
+            const avgR = vals.length ? mean(vals) : -0.65;
+            rawDbTal.set(tm, avgR);
+          }
+          const allDbVals = [...rawDbTal.values()];
+          const dbM = allDbVals.length ? mean(allDbVals) : 0;
+          const dbSd = allDbVals.length ? stdDev(allDbVals) : 1;
+          for (const tm of dbTeams) {
+            const rostZ = ((rawDbTal.get(tm) ?? -0.65) - dbM) / dbSd;
+            const prevPdZ = prevCtxS?.ridgePassDefZ?.[tm] ?? 0;
+            preDbTalentZ.set(tm, clamp(0.65 * rostZ + 0.35 * prevPdZ, -2.5, 2.5));
+          }
+        }
         const wrGLSeason = wrGameLoadBySeason.get(s);
         let poolExpl20 = 0;
         let poolRec = 0;
@@ -1538,27 +1592,33 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
           const { a, fbsOpps, effGp } = getWeightedEff(x.agg);
           const effWgp = calcWrWgp(x.agg, effGp);
           const oppList = fbsOpps.length ? fbsOpps : a.opponents;
-          const opp = nonQbOppAdjFor(oppList, 'passDef');
+          const passDefOpp = nonQbOppAdjFor(oppList, 'passDef');
+          const oppDbTalentZ = wrV48cEnabled && oppList.length
+            ? mean(oppList.map(o => preDbTalentZ.get(o) ?? -0.85))
+            : 0;
+          const opp = wrV48cEnabled
+            ? (1 - wrV48cDbWeight) * passDefOpp + wrV48cDbWeight * (oppDbTalentZ * posMult)
+            : passDefOpp;
           const recYpg = a.rec_yds / effWgp + 13 * posMult * opp;
           const recTdPg = (a.rec_td + 0.5) / (effWgp + 1.5) + 0.10 * posMult * opp;
           const recPpa = (a.ppa_all_w > 0 ? a.ppa_all_sum / a.ppa_all_w : 0) + 0.15 * posMult * opp;
           // Cached receiving explosive field is strictly pbp_expl_rec_20 (no receiving 10+ field exists)
-          const explPg = a.pbp_expl_rec_20 / effWgp;
+          const explPg = a.pbp_expl_rec_20 / effWgp + (wrV48cEnabled ? 0.10 * posMult * opp : 0);
           const explRate = (a.pbp_expl_rec_20 + priorWrExplRate * 20) / (a.rec + 20);
-          // Shrunk opponent-adjusted yards per reception
+          // Shrunk opponent-adjusted yards per reception (dropped in v4.8c!)
           const ypr = (a.rec_yds + 12.5 * 18) / (a.rec + 18) + 1.2 * posMult * opp;
           // Tempered shareMix: damp low-pass-volume / weak-schedule sole-target inflation
           const teamPy = Math.max(600, wTPy.get(a.team) || tPy.get(a.team) || 2000);
           const teamPa = Math.max(100, wTPa.get(a.team) || tPa.get(a.team) || 300);
           const rawShareMix = 0.5 * (a.rec_yds / teamPa) + 0.5 * (a.rec_yds / teamPy);
-          const shareTemper = clamp(teamPa / 330, 0.85, 1.10) * (1 + 0.08 * clamp(opp, -1.5, 1.5));
+          const shareTemper = clamp(teamPa / 330, 0.85, 1.10) * (1 + (wrV48cEnabled ? 0.12 : 0.08) * clamp(opp, -1.5, 1.5));
           const shareMix = rawShareMix * shareTemper;
           const volPg = (a.rec * 1.5 + a.pbp_targets * 0.5) / effWgp;
           // Tightly capped additive gadget + return bonus [0, +0.15z] (slashes old +0.90z return inflation!)
           const rushGadgetBonus = clamp((a.rush_yds / effWgp) / 20 * 0.08, 0, 0.10);
           const retBonus = clamp(((a.pr_yds + a.kr_yds) / effWgp) / 40 * 0.08 + (a.pr_td + a.kr_td) * 0.03, 0, 0.08);
           const apBonus = clamp(rushGadgetBonus + retBonus, 0, 0.15);
-          return { effWgp, recYpg, recTdPg, recPpa, explPg, explRate, ypr, shareMix, volPg, apBonus, fbsRec: a.rec, fbsOpps: oppList };
+          return { effWgp, recYpg, recTdPg, recPpa, explPg, explRate, ypr, shareMix, volPg, apBonus, fbsRec: a.rec, fbsOpps: oppList, oppDbTalentZ };
         };
         const cMap = new Map<string, ReturnType<typeof calcWr>>();
         for (const x of list) cMap.set(getKey(x.agg), calcWr(x));
@@ -1574,15 +1634,19 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
         for (const x of list) {
           const k = getKey(x.agg);
           const c = cMap.get(k)!;
+          const wrWorkValBonusZ = 0;
           const explMix = 0.50 * clamp(exRtZ.get(k) ?? 0, -1.5, 2.0) + 0.50 * (exPgZ.get(k) ?? 0);
+          const wYpr = (wrV48cEnabled && wrV48cVolSwap) ? 0.06 : 0.09;
+          const wVol = (wrV48cEnabled && wrV48cVolSwap) ? 0.09 : 0.06;
+          // v4.8c-lite: preserve proven v4.8b scoring backbone (no wrWorkValBonusZ, keeps ypr + explMix!)
           const wrBaseProdZ = clamp(
             0.26 * (ypgZ.get(k) ?? 0) +
             0.22 * (ppaZ.get(k) ?? 0) +
             0.15 * (tdZ.get(k) ?? 0) +
             0.14 * explMix +
-            0.09 * (yprZ.get(k) ?? 0) +
+            wYpr * (yprZ.get(k) ?? 0) +
             0.08 * (shZ.get(k) ?? 0) +
-            0.06 * (volZ.get(k) ?? 0),
+            wVol * (volZ.get(k) ?? 0),
             -3.0, 3.2
           );
           const prodZ = clamp(wrBaseProdZ + c.apBonus, -3.0, 3.35);
@@ -1591,7 +1655,7 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
             pos: 'WR', subPos: null, gp: x.agg.gp, vol: x.vol, estSnapsPg: x.snapsPg,
             prodZ, passAtt: 0, passProdZ: 0, rushAtt: 0, rushProdZ: 0,
             effWorkloadGp: c.effWgp, curRec: x.agg.rec, fbsRec: c.fbsRec,
-            wrBaseProdZ, wrApBonusZ: c.apBonus,
+            wrBaseProdZ, wrApBonusZ: c.apBonus, wrWorkValBonusZ, wrOppDbTalentZ: c.oppDbTalentZ,
             teamGames: x.tg, defPd: 0, defTot: 0, opponents: c.fbsOpps
           });
         }
@@ -1833,11 +1897,14 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
     wrProdBaseZ?: number;
     wrApBonusZ?: number;
     wrYouthAdjZ?: number;
+    wrWorkValBonusZ?: number;
+    wrOppDbTalentZ?: number;
     wrOwnCastZ?: number;
     wrRelCastZ?: number;
     wrQualityGate?: number;
     wrSupportAdjZ?: number;
     wrTaperDir?: 'up' | 'down' | 'none';
+    wrDiffSchoolDisc?: number;
   };
 
   const allByTeamPos = new Map<string, Partial<Record<EnginePositionGroup, InternalPlayer[]>>>();
@@ -1902,6 +1969,7 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
       let curWrVol = 0, curWrProd = 0, curWrApSum = 0, curWrBaseProd = 0;
       let priorDecWrVol = 0, priorDecWrProd = 0, priorDecWrApSum = 0, priorDecWrBaseProd = 0;
       let priorOnlyWrW = 0, priorOnlyWrProd = 0;
+      let wrWorkValSum = 0, wrOppDbSum = 0, wrOppDbW = 0, wrMaxDiffDisc = 1.0, wrHasProvenP4Xfer = false;
       let priorOnlyRushW = 0, priorOnlyRushProd = 0;
       let curGp = 0, curSnapsPg = 0, prevSnapsPg = 0, prevGp = 0, prevProd = 0, prevStarter = false;
       let curPassAtt = 0, curAdjRushAtt = 0, priorPassAtt = 0, priorSeasonPassAtt = 0, curQbEffWgp = 0;
@@ -1928,7 +1996,12 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
           : (h.team !== team ? 0.22 * clamp(rawShift, -1.5, 1.5) : 0);
         const hProd = clamp(h.prodZ - tPenalty, -3, (pos === 'WR' && wrV48Enabled) ? 3.35 : 3.2);
         const isWrDiffSchool = pos === 'WR' && wrV48Enabled && h.season < targetSeason && h.team !== team;
-        const wrSchoolDisc = isWrDiffSchool ? wrV48DiffSchoolDisc : 1.0;
+        const isProvenP4ToP4Wr = isWrDiffSchool && wrV48cEnabled &&
+          isP4Team(h.team, h.season) && isP4Team(team, targetSeason) &&
+          (h.fbsRec ?? h.curRec ?? 0) >= 30;
+        if (isProvenP4ToP4Wr) wrHasProvenP4Xfer = true;
+        const wrSchoolDisc = isWrDiffSchool ? (isProvenP4ToP4Wr ? 0.90 : wrV48DiffSchoolDisc) : 1.0;
+        if (isWrDiffSchool && (lag === 1 || wrMaxDiffDisc === 1.0)) wrMaxDiffDisc = wrSchoolDisc;
         const effV = h.vol * rw * wrSchoolDisc;
         wVol += effV;
         wProd += hProd * effV;
@@ -1936,6 +2009,11 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
         if (pos === 'WR' && wrV48Enabled) {
           const hBase = clamp((h.wrBaseProdZ ?? h.prodZ) - tPenalty, -3, 3.2);
           const hAp = clamp(h.wrApBonusZ ?? 0, 0, 0.15);
+          wrWorkValSum += (h.wrWorkValBonusZ ?? 0) * effV;
+          if (h.wrOppDbTalentZ !== undefined) {
+            wrOppDbSum += h.wrOppDbTalentZ * effV;
+            wrOppDbW += effV;
+          }
           if (h.season === targetSeason) {
             curFbsRec += h.fbsRec ?? h.curRec ?? 0;
             curRec += h.curRec ?? 0;
@@ -2123,6 +2201,18 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
       } else if (pos === 'RB' && rbV45Enabled && priorZ < 0 && (curRushCar + priorRushCar) >= 150) {
         // Breakout walk-on with 150+ real FBS carries: obsolete HS unranked tag anchors at starter avg (0.0)
         priorZ = 0;
+      } else if (pos === 'WR' && wrV48cEnabled && priorZ < 0) {
+        // v4.8c: Two-stage walk-on / unranked prior reset (stops 1-year G5 pop-ups jumping 5-star P4 WRs!)
+        const careerRecTot = curFbsRec + priorFbsRec;
+        const wrAvgDb = wrOppDbW > 0 ? wrOppDbSum / wrOppDbW : 0;
+        if (priorFbsRec >= 90 || (priorFbsRec >= 55 && wrAvgDb >= 0.25)) {
+          const priorCollegeMean = priorOnlyWrW > 0 ? priorOnlyWrProd / priorOnlyWrW : 0;
+          priorZ = clamp(priorCollegeMean * (priorFbsRec / (priorFbsRec + 35)), -0.35, 1.5);
+        } else if (careerRecTot >= 90 || (careerRecTot >= 55 && wrAvgDb >= 0.25)) {
+          priorZ = 0;
+        } else if (careerRecTot >= 45) {
+          priorZ = Math.max(priorZ, -0.35);
+        }
       } else if (pos === 'WR' && wrV48Enabled && priorZ < 0 && priorFbsRec >= 45 && priorOnlyWrW > 0) {
         const priorCollegeMean = priorOnlyWrProd / priorOnlyWrW;
         priorZ = clamp(priorCollegeMean * (priorFbsRec / (priorFbsRec + 35)), -0.35, 1.5);
@@ -2200,7 +2290,7 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
         : (pos === 'RB' && rbV45Enabled)
           ? (isTransfer ? 1.0 + 0.15 * clamp(1 - curRushCar / 120, 0, 1) : 1.0)
           : (pos === 'WR' && wrV48Enabled)
-            ? (isTransfer ? 1.0 + 0.12 * clamp(1 - curFbsRec / 45, 0, 1) : 1.0)
+            ? ((wrV48cEnabled && wrHasProvenP4Xfer) ? 1.0 : (isTransfer ? 1.0 + 0.12 * clamp(1 - curFbsRec / 45, 0, 1) : 1.0))
             : (isTransfer ? 1.12 : 1.0);
       const effK = PRIOR_SHRINK_K[pos] * kMult * (injuryLimited ? 1.15 : 1.0);
       let prodZ: number | null = wVol > 0 ? clamp(wProd / wVol, -3, 3.2) : null;
@@ -2292,14 +2382,21 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
           ? (p.year != null && p.year <= 2 && eYr != null && eYr >= targetSeason - 1 && !isTransfer)
           : (targetSeason - rec.recruitYear + 1 <= 2);
         const isD2Like = !rec.matched && careerFbsRec >= 100 && (p.year == null || p.year >= 3 || yr >= 2);
+        const minRecRate = wrV48cEnabled ? 4.0 : 3.5;
+        const minCareerRec = wrV48cEnabled ? 60 : 45;
         const rateOk = throughWeek === 0
-          ? (prevGp > 0 && priorSeasonFbsRec / Math.max(1, prevGp) >= 3.5)
-          : (wrRecPerIntGp >= 3.5);
+          ? (prevGp > 0 && priorSeasonFbsRec / Math.max(1, prevGp) >= minRecRate)
+          : (wrRecPerIntGp >= minRecRate);
         let yAdj = 0;
-        if (careerFbsRec >= 45 && rateOk && wBase > -0.25 && verifiedYoung && !isD2Like) {
+        if (careerFbsRec >= minCareerRec && rateOk && wBase > -0.25 && verifiedYoung && !isD2Like) {
           const effScale = clamp((wBase + 0.25) / 1.0, 0, 1);
-          if (yr === 1) yAdj = round3(0.12 * effScale);
-          else if (yr === 2) yAdj = round3(0.07 * effScale);
+          if (wrV48cEnabled) {
+            const volScale = clamp(0.30 + 0.70 * ((careerFbsRec - 60) / 70), 0.30, 1.0);
+            if (yr <= 2) yAdj = round3(0.16 * effScale * volScale);
+          } else {
+            if (yr === 1) yAdj = round3(0.12 * effScale);
+            else if (yr === 2) yAdj = round3(0.07 * effScale);
+          }
         }
         wrProdBaseZ = round3(wBase);
         wrApBonusZ = round3(wAp);
@@ -2349,6 +2446,9 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
         curFbsRec: pos === 'WR' && wrV48Enabled ? curFbsRec : undefined,
         priorRec: pos === 'WR' && wrV48Enabled ? priorFbsRec : undefined,
         wrProdBaseZ, wrApBonusZ, wrYouthAdjZ,
+        wrWorkValBonusZ: pos === 'WR' && wrV48cEnabled && wVol > 0 ? round3(wrWorkValSum / wVol) : undefined,
+        wrOppDbTalentZ: pos === 'WR' && wrV48cEnabled && wrOppDbW > 0 ? round3(wrOppDbSum / wrOppDbW) : undefined,
+        wrDiffSchoolDisc: pos === 'WR' && wrV48Enabled ? round2(wrMaxDiffDisc) : undefined,
         wrTaperDir: pos === 'WR' && wrV48Enabled ? wrTaperDir : undefined,
         curOpponents, priorOpponents
       });
@@ -2585,16 +2685,25 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
         const avgOppTalZ = opps.length
           ? mean(opps.map(o => (inputs.qbOverallRosterTalentOverride?.[o] ?? overallRosterTalentZ[o]) ?? FCS_CONF_RIDGE_Z))
           : 0;
+        const avgOppOffCastZ = (wrV48cEnabled && opps.length)
+          ? mean(opps.map(o => {
+              const oQb = stdUnitPrior.QB[o] ?? 0;
+              const oOl = stdUnitPrior.OL[o] ?? 0;
+              const oCz = offCoachVotZByTeam[o] ?? 0;
+              return hasCoachVot ? (0.55 * oQb + 0.25 * oOl + 0.20 * oCz) : (0.68 * oQb + 0.32 * oOl);
+            }))
+          : avgOppTalZ;
         const relWrCastZ = clamp(ownWrCastZ - avgOppTalZ, -2.5, 2.5);
         const castDeficit = clamp(-relWrCastZ, 0, 1.5);
         const absTaper = clamp((0.50 - ownWrCastZ) / 0.30, 0, 1);
         const indivWrZ = wr.wrProdBaseZ ?? wr.playerZ;
+        const g5CastGateOk = !wrV48cEnabled || (relWrCastZ < -0.50 && ownWrCastZ < avgOppOffCastZ - 0.35);
         let wrGate = 0;
         let wrAdjZ = 0;
         if (wr.prodZ !== null) {
           if (!wrV48bEnabled && ownWrCastZ > 0.50) {
             wrAdjZ = -0.05 * Math.min(1.5, ownWrCastZ - 0.50);
-          } else if (ownWrCastZ < 0.50 && castDeficit > 0 && absTaper > 0) {
+          } else if (ownWrCastZ < 0.50 && castDeficit > 0 && absTaper > 0 && g5CastGateOk) {
             wrGate = clamp((indivWrZ + 0.35) / 1.35, 0, 1);
             wrAdjZ = clamp(0.16 * castDeficit * absTaper * wrGate, 0, 0.18);
           }
@@ -2828,6 +2937,9 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
           wrProdBaseZ: pl.wrProdBaseZ,
           wrApBonusZ: pl.wrApBonusZ,
           wrYouthAdjZ: pl.wrYouthAdjZ,
+          wrWorkValBonusZ: pl.wrWorkValBonusZ,
+          wrOppDbTalentZ: pl.wrOppDbTalentZ,
+          wrDiffSchoolDisc: pl.wrDiffSchoolDisc,
           wrOwnCastZ: pl.wrOwnCastZ,
           wrRelCastZ: pl.wrRelCastZ,
           wrQualityGate: pl.wrQualityGate,

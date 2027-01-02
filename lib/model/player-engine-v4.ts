@@ -3762,6 +3762,10 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
             const rotCap = round2(77.0 + clamp(pl.estSnapsPg / Math.max(0.1, 0.70 * snapThresh), 0, 1) * 4.5);
             rating = Math.min(rating, rotCap);
           }
+          // v5.3+: close GP<=3 cameo loopholes on LB/CB/S (DL already locked in Phase 16 -> exact 0.000000 drift!)
+          if (pos !== 'DL' && pl.curGp <= 3) {
+            rating = round2(Math.min(rating, 81.5));
+          }
         }
 
         // Healthy low-snap backup scaling (never applied to injury_limited stars!)

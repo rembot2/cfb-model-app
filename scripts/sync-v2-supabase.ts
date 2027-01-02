@@ -628,7 +628,7 @@ async function main() {
     olV51RosterW: getNumArg('--ol-rw', 0.50)
   };
   const dlV52Enabled = !process.argv.includes('--no-dl-v52');
-  const lbV53Enabled = process.argv.includes('--lb-v53');
+  const lbV53Enabled = !process.argv.includes('--no-lb-v53');
   const cbV54Enabled = process.argv.includes('--cb-v54');
   const sV55Enabled = process.argv.includes('--s-v55');
   const defV52Opts = {
@@ -636,7 +636,7 @@ async function main() {
     dlV52TeamDefW: getNumArg('--dl-tw', 0.40),
     dlV52KPrior: getNumArg('--dl-k', 36),
     enableLbV53: lbV53Enabled,
-    lbV53TeamDefW: getNumArg('--lb-tw', 0.40),
+    lbV53TeamDefW: getNumArg('--lb-tw', 0.45),
     lbV53KPrior: getNumArg('--lb-k', 40),
     enableCbV54: cbV54Enabled,
     cbV54TeamDefW: getNumArg('--cb-tw', 0.45),
@@ -647,7 +647,7 @@ async function main() {
     defV52PbpMode: (process.argv.includes('--def-pbp') ? process.argv[process.argv.indexOf('--def-pbp') + 1] : 'weighted') as 'weighted' | 'drop'
   };
   const dlAlphaArg = dlV52Enabled ? getNumArg('--dl-alpha', 0.40) : 0.22;
-  const lbAlphaArg = lbV53Enabled ? getNumArg('--lb-alpha', 0.40) : 0.22;
+  const lbAlphaArg = lbV53Enabled ? getNumArg('--lb-alpha', 0.45) : 0.22;
   const cbAlphaArg = cbV54Enabled ? getNumArg('--cb-alpha', 0.40) : 0.22;
   const sAlphaArg = sV55Enabled ? getNumArg('--s-alpha', 0.40) : 0.22;
   const qbV47Opts = qbV47Enabled ? {

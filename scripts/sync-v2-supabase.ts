@@ -619,6 +619,38 @@ async function main() {
     depthV5SameTierMult: getNumArg('--dv5-same', 0.85),
     depthV5UpTierMult: getNumArg('--dv5-up', 0.40)
   } : { enableDepthV5: false };
+  const dedupeV51Enabled = !process.argv.includes('--no-dedupe-v51');
+  const olV51Enabled = !process.argv.includes('--no-ol-v51');
+  const olV51Opts = {
+    enableDedupeV51: dedupeV51Enabled,
+    enableOlV51: olV51Enabled,
+    olV51EffMode: (process.argv.includes('--ol-eff') ? process.argv[process.argv.indexOf('--ol-eff') + 1] : 'v50') as 'v50' | 'balanced' | 'pass_plus',
+    olV51RosterW: getNumArg('--ol-rw', 0.50)
+  };
+  const dlV52Enabled = !process.argv.includes('--no-dl-v52');
+  const lbV53Enabled = !process.argv.includes('--no-lb-v53');
+  const cbV54Enabled = !process.argv.includes('--no-cb-v54');
+  const sV55Enabled = !process.argv.includes('--no-s-v55');
+  const defV52Opts = {
+    enableDlV52: dlV52Enabled,
+    dlV52TeamDefW: getNumArg('--dl-tw', 0.40),
+    dlV52KPrior: getNumArg('--dl-k', 36),
+    enableLbV53: lbV53Enabled,
+    lbV53TeamDefW: getNumArg('--lb-tw', 0.45),
+    lbV53KPrior: getNumArg('--lb-k', 40),
+    enableCbV54: cbV54Enabled,
+    cbV54TeamDefW: getNumArg('--cb-tw', 0.50),
+    cbV54KPrior: getNumArg('--cb-k', 34),
+    cbV54DepthWeights: cbV54Enabled ? [0.36, 0.28, 0.20, 0.08, 0.08] : undefined,
+    enableSV55: sV55Enabled,
+    sV55TeamDefW: getNumArg('--s-tw', 0.50),
+    sV55KPrior: getNumArg('--s-k', 36),
+    defV52PbpMode: (process.argv.includes('--def-pbp') ? process.argv[process.argv.indexOf('--def-pbp') + 1] : 'weighted') as 'weighted' | 'drop'
+  };
+  const dlAlphaArg = dlV52Enabled ? getNumArg('--dl-alpha', 0.40) : 0.22;
+  const lbAlphaArg = lbV53Enabled ? getNumArg('--lb-alpha', 0.45) : 0.22;
+  const cbAlphaArg = cbV54Enabled ? getNumArg('--cb-alpha', 0.45) : 0.22;
+  const sAlphaArg = sV55Enabled ? getNumArg('--s-alpha', 0.45) : 0.22;
   const qbV47Opts = qbV47Enabled ? {
     enableQbV47: true,
     qbV47DiffSchoolDisc: getNumArg('--qb-disc', 0.45),
@@ -635,7 +667,7 @@ async function main() {
   } : { enableQbV47: false };
   const nonQbAlphaMode = process.argv.includes('--nonqb-alpha') ? process.argv[process.argv.indexOf('--nonqb-alpha') + 1] : 'v46c_085';
   const nonQbOppAdjAlpha = nonQbAlphaMode === 'v46c_085'
-    ? { rb: 0.85, wr: wrAlphaArg, te: teAlphaArg, dl: 0.22, lb: 0.22, cb: 0.22, s: 0.22 }
+    ? { rb: 0.85, wr: wrAlphaArg, te: teAlphaArg, dl: dlAlphaArg, lb: lbAlphaArg, cb: cbAlphaArg, s: sAlphaArg }
     : nonQbAlphaMode === 'v46c_090'
       ? { rb: 0.90, wr: 1.0, te: 1.0, dl: 0.22, lb: 0.22, cb: 0.22, s: 0.22 }
     : nonQbAlphaMode === 'v46c_095'
@@ -750,7 +782,9 @@ async function main() {
       ...qbV47Opts,
       ...wrV48Opts,
       ...teV49Opts,
-      ...depthV5Opts
+      ...depthV5Opts,
+      ...olV51Opts,
+      ...defV52Opts
     });
     engPreBySeason.set(s, engPre);
 
@@ -802,7 +836,9 @@ async function main() {
       ...qbV47Opts,
       ...wrV48Opts,
       ...teV49Opts,
-      ...depthV5Opts
+      ...depthV5Opts,
+      ...olV51Opts,
+      ...defV52Opts
     });
     engCurBySeason.set(s, engCur);
 
@@ -962,7 +998,9 @@ async function main() {
             ...qbV47Opts,
             ...wrV48Opts,
             ...teV49Opts,
-            ...depthV5Opts
+            ...depthV5Opts,
+            ...olV51Opts,
+            ...defV52Opts
           });
       engByWk.set(wk, engWk);
 

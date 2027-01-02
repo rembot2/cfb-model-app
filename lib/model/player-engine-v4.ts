@@ -290,6 +290,28 @@ export type V4PlayerEngineInputs = {
   olV51RosterW?: number;
   /** v5.1: optional OL depth weights override. */
   olV51DepthWeights?: number[];
+  /** v5.2 (Phase 16): DL true-talent overhaul (drops dead pbp_def_run_stops, havoc-first EDGE/IDL, clamps, LTD_GP, P4 continuity). */
+  enableDlV52?: boolean;
+  dlV52TeamDefW?: number;
+  dlV52KPrior?: number;
+  dlV52DepthWeights?: number[];
+  /** v5.3 (Phase 17): LB true-talent overhaul (solves bad-defense tackle-sponge bias, havoc+EPA+money_stops, clamps, LTD_GP). */
+  enableLbV53?: boolean;
+  lbV53TeamDefW?: number;
+  lbV53KPrior?: number;
+  lbV53DepthWeights?: number[];
+  /** v5.4 (Phase 18): CB true-talent overhaul (solves shutdown-corner low-tackle paradox, drops neg pbp_pbu, clamps, LTD_GP). */
+  enableCbV54?: boolean;
+  cbV54TeamDefW?: number;
+  cbV54KPrior?: number;
+  cbV54DepthWeights?: number[];
+  /** v5.5 (Phase 19): S true-talent overhaul (coverage playmaking + run-support havoc, drops pbp_pbu & run_stops, clamps, LTD_GP). */
+  enableSV55?: boolean;
+  sV55TeamDefW?: number;
+  sV55KPrior?: number;
+  sV55DepthWeights?: number[];
+  /** v5.2-5.5: optional defensive DB split tweak or PBP blend scale for diagnostic sweeps (default 1.0). */
+  defV52PbpMode?: 'weighted' | 'drop';
 };
 
 export type V4PlayerEngineResult = {
@@ -892,6 +914,22 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
   const olV51EffMode = inputs.olV51EffMode ?? 'v50';
   const olV51RosterW = clamp(inputs.olV51RosterW ?? 0.50, 0.20, 0.80);
   const olDepthW = (olV51Enabled && inputs.olV51DepthWeights) ? inputs.olV51DepthWeights : ENGINE_DEPTH_WEIGHTS.OL;
+  const dlV52Enabled = Boolean(inputs.enableDlV52);
+  const lbV53Enabled = Boolean(inputs.enableLbV53);
+  const cbV54Enabled = Boolean(inputs.enableCbV54);
+  const sV55Enabled = Boolean(inputs.enableSV55);
+  const defPbpDrop = inputs.defV52PbpMode === 'drop';
+  const isDefUpgraded = (pos: EnginePositionGroup) =>
+    (pos === 'DL' && dlV52Enabled) || (pos === 'LB' && lbV53Enabled) ||
+    (pos === 'CB' && cbV54Enabled) || (pos === 'S' && sV55Enabled);
+  const getDefDepthW = (pos: EnginePositionGroup) => {
+    if (pos === 'OL') return olDepthW;
+    if (pos === 'DL' && dlV52Enabled && inputs.dlV52DepthWeights) return inputs.dlV52DepthWeights;
+    if (pos === 'LB' && lbV53Enabled && inputs.lbV53DepthWeights) return inputs.lbV53DepthWeights;
+    if (pos === 'CB' && cbV54Enabled && inputs.cbV54DepthWeights) return inputs.cbV54DepthWeights;
+    if (pos === 'S' && sV55Enabled && inputs.sV55DepthWeights) return inputs.sV55DepthWeights;
+    return ENGINE_DEPTH_WEIGHTS[pos];
+  };
 
   const idAliasBySeason = new Map<number, Map<string, string>>();
   const dedupedTarget = dedupeV51Enabled ? dedupeRosterRows(rawRosterInput) : null;
@@ -2066,7 +2104,7 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
       }
     }
 
-    // --- DEFENSE (v4.4: smooth4 rushOff/passOff + 0.20x FCS discount w/ weighted effGp) ---
+    // --- DEFENSE (v4.4 legacy / v5.2 DL / v5.3 LB / v5.4 CB / v5.5 S) ---
     for (const pos of DEF_GROUPS) {
       const list = byPos[pos].filter(x => x.vol >= 2);
       if (pos === 'DL') {
@@ -2081,6 +2119,9 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
           const rsZ = zFromPool(sl, base, getItemKey, x => { const { a, effGp } = getWeightedEff(x.agg); return a.pbp_def_run_stops / effGp; });
           const epaZ = zFromPool(sl, base, getItemKey, x => { const { a, effGp } = getWeightedEff(x.agg); return a.pbp_def_epa / effGp; });
           const mpZ = zFromPool(sl, base, getItemKey, x => { const { a, effGp } = getWeightedEff(x.agg); return a.pbp_money_pressures / effGp; });
+          const msZ = dlV52Enabled ? zFromPool(sl, base, getItemKey, x => { const { a, effGp } = getWeightedEff(x.agg); return a.pbp_money_stops / effGp; }) : new Map<string, number>();
+          const pdZ = dlV52Enabled ? zFromPool(sl, base, getItemKey, x => { const { a, effGp } = getWeightedEff(x.agg); return a.def_pd / effGp; }) : new Map<string, number>();
+          const stZ = dlV52Enabled ? zFromPool(sl, base, getItemKey, x => { const { a, effGp } = getWeightedEff(x.agg); return a.pbp_def_stops / effGp; }) : new Map<string, number>();
 
           for (const x of sl) {
             const k = getKey(x.agg);
@@ -2091,11 +2132,30 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
               : 0.65 * nonQbOppAdjFor(oppList, 'rushOff') + 0.35 * nonQbOppAdjFor(oppList, 'passOff');
             const teamRushDef = nonQbCtx?.ridgeRushDefZ?.[x.agg.team] ?? 0;
             const teamPassDef = nonQbCtx?.ridgePassDefZ?.[x.agg.team] ?? nonQbCtx?.ridgeDefZ?.[x.agg.team] ?? 0;
-            const raw = sub === 'EDGE'
-              ? 0.28 * (sZ.get(k) ?? 0) + 0.16 * (hZ.get(k) ?? 0) + 0.20 * (tZ.get(k) ?? 0) +
-                0.18 * (epaZ.get(k) ?? 0) + 0.10 * (mpZ.get(k) ?? 0) + 0.08 * teamPassDef
-              : 0.28 * (rsZ.get(k) ?? 0) + 0.20 * (tZ.get(k) ?? 0) + 0.14 * ((sZ.get(k) ?? 0) + (hZ.get(k) ?? 0)) * 0.5 +
-                0.18 * (epaZ.get(k) ?? 0) + 0.20 * teamRushDef;
+            let raw = 0;
+            if (dlV52Enabled) {
+              const tW = clamp(inputs.dlV52TeamDefW ?? 0.22, 0, 0.50);
+              const indW = 1 - tW;
+              // Zero pbp_def_run_stops (0% populated 2022–2024, r=-0.0156!) and zero raw tackle volume!
+              const pbpOk = !defPbpDrop;
+              const edgeInd = pbpOk
+                ? 0.28 * (sZ.get(k) ?? 0) + 0.22 * (tZ.get(k) ?? 0) + 0.14 * (hZ.get(k) ?? 0) +
+                  0.10 * (pdZ.get(k) ?? 0) + 0.10 * (mpZ.get(k) ?? 0) + 0.08 * (msZ.get(k) ?? 0) + 0.08 * (epaZ.get(k) ?? 0)
+                : 0.38 * (sZ.get(k) ?? 0) + 0.30 * (tZ.get(k) ?? 0) + 0.18 * (hZ.get(k) ?? 0) + 0.14 * (pdZ.get(k) ?? 0);
+              const idlInd = pbpOk
+                ? 0.32 * (tZ.get(k) ?? 0) + 0.22 * (sZ.get(k) ?? 0) + 0.14 * (hZ.get(k) ?? 0) +
+                  0.10 * (mpZ.get(k) ?? 0) + 0.08 * (pdZ.get(k) ?? 0) + 0.08 * (epaZ.get(k) ?? 0) + 0.06 * (stZ.get(k) ?? 0)
+                : 0.42 * (tZ.get(k) ?? 0) + 0.28 * (sZ.get(k) ?? 0) + 0.18 * (hZ.get(k) ?? 0) + 0.12 * (pdZ.get(k) ?? 0);
+              raw = sub === 'EDGE'
+                ? indW * edgeInd + tW * (0.65 * teamPassDef + 0.35 * teamRushDef)
+                : indW * idlInd + tW * (0.70 * teamRushDef + 0.30 * teamPassDef);
+            } else {
+              raw = sub === 'EDGE'
+                ? 0.28 * (sZ.get(k) ?? 0) + 0.16 * (hZ.get(k) ?? 0) + 0.20 * (tZ.get(k) ?? 0) +
+                  0.18 * (epaZ.get(k) ?? 0) + 0.10 * (mpZ.get(k) ?? 0) + 0.08 * teamPassDef
+                : 0.28 * (rsZ.get(k) ?? 0) + 0.20 * (tZ.get(k) ?? 0) + 0.14 * ((sZ.get(k) ?? 0) + (hZ.get(k) ?? 0)) * 0.5 +
+                  0.18 * (epaZ.get(k) ?? 0) + 0.20 * teamRushDef;
+            }
             pushScored({
               season: s, team: x.agg.team, cfbd_id: x.agg.cfbd_id, name: x.agg.name,
               pos: 'DL', subPos: sub, gp: x.agg.gp, vol: x.vol, estSnapsPg: x.snapsPg,
@@ -2107,6 +2167,7 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
         }
       } else {
         const posAlpha = pos === 'LB' ? (nqAlpha.lb ?? 0.22) : pos === 'CB' ? (nqAlpha.cb ?? 0.22) : (nqAlpha.s ?? 0.22);
+        const upgraded = isDefUpgraded(pos);
         const qual = list.filter(x => x.agg.gp >= (s === targetSeason && throughWeek <= 3 ? 1 : 2) && x.snapsPg >= STARTER_SNAPS_THRESHOLD[pos]);
         const base = qual.length >= 10 ? qual : list;
         const stZ = zFromPool(list, base, getItemKey, x => { const { a, effGp } = getWeightedEff(x.agg); return a.pbp_def_stops / effGp; });
@@ -2115,6 +2176,14 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
         const msZ = zFromPool(list, base, getItemKey, x => { const { a, effGp } = getWeightedEff(x.agg); return a.pbp_money_stops / effGp; });
         const pbuZ = zFromPool(list, base, getItemKey, x => { const { a, effGp } = getWeightedEff(x.agg); return (a.def_pd + a.pbp_pbu * 0.5) / effGp; });
         const intZ = zFromPool(list, base, getItemKey, x => { const { a, effGp } = getWeightedEff(x.agg); return (a.def_int + a.pbp_int * 0.5) / effGp; });
+        // Upgraded universal box-score disruption z-scores (zero pbp_pbu, zero def_tot/def_ast!)
+        const skZ = upgraded ? zFromPool(list, base, getItemKey, x => { const { a, effGp } = getWeightedEff(x.agg); return a.def_sacks / effGp; }) : new Map<string, number>();
+        const hurZ = upgraded ? zFromPool(list, base, getItemKey, x => { const { a, effGp } = getWeightedEff(x.agg); return a.def_hur / effGp; }) : new Map<string, number>();
+        const mpZ = upgraded ? zFromPool(list, base, getItemKey, x => { const { a, effGp } = getWeightedEff(x.agg); return a.pbp_money_pressures / effGp; }) : new Map<string, number>();
+        const pdOnlyZ = upgraded ? zFromPool(list, base, getItemKey, x => { const { a, effGp } = getWeightedEff(x.agg); return a.def_pd / effGp; }) : new Map<string, number>();
+        const tdZ = upgraded ? zFromPool(list, base, getItemKey, x => { const { a, effGp } = getWeightedEff(x.agg); return a.def_td / effGp; }) : new Map<string, number>();
+        // Bayesian-shrunk impact INT rate (avoids zero-skew blowups while preserving playmakers!)
+        const intCleanZ = upgraded ? zFromPool(list, base, getItemKey, x => { const { a, effGp } = getWeightedEff(x.agg); return (a.def_int + a.pbp_int * 0.35 + a.def_td * 0.8) / (effGp + 1.5); }) : new Map<string, number>();
 
         for (const x of list) {
           const k = getKey(x.agg);
@@ -2127,16 +2196,52 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
               : 0.65 * nonQbOppAdjFor(oppList, 'passOff') + 0.35 * nonQbOppAdjFor(oppList, 'rushOff');
           const teamRushDef = nonQbCtx?.ridgeRushDefZ?.[x.agg.team] ?? 0;
           const teamPassDef = nonQbCtx?.ridgePassDefZ?.[x.agg.team] ?? nonQbCtx?.ridgeDefZ?.[x.agg.team] ?? 0;
+          const teamDef = nonQbCtx?.ridgeDefZ?.[x.agg.team] ?? 0;
           let raw = 0;
           if (pos === 'LB') {
-            raw = 0.30 * (stZ.get(k) ?? 0) + 0.18 * (tZ.get(k) ?? 0) + 0.20 * (epaZ.get(k) ?? 0) +
-                  0.12 * (msZ.get(k) ?? 0) + 0.10 * ((pbuZ.get(k) ?? 0) + (intZ.get(k) ?? 0)) * 0.5 + 0.10 * teamRushDef;
+            if (lbV53Enabled) {
+              const tW = clamp(inputs.lbV53TeamDefW ?? 0.25, 0, 0.55);
+              const indW = 1 - tW;
+              // Zero tackle-sponge raw def_tot/def_ast! Havoc + EPA + money stops + coverage playmaking
+              const ind = !defPbpDrop
+                ? 0.22 * (tZ.get(k) ?? 0) + 0.20 * (skZ.get(k) ?? 0) + 0.12 * (hurZ.get(k) ?? 0) +
+                  0.10 * (mpZ.get(k) ?? 0) + 0.10 * (msZ.get(k) ?? 0) + 0.10 * (epaZ.get(k) ?? 0) +
+                  0.08 * (pdOnlyZ.get(k) ?? 0) + 0.08 * (intCleanZ.get(k) ?? 0)
+                : 0.30 * (tZ.get(k) ?? 0) + 0.26 * (skZ.get(k) ?? 0) + 0.16 * (hurZ.get(k) ?? 0) +
+                  0.14 * (pdOnlyZ.get(k) ?? 0) + 0.14 * (intCleanZ.get(k) ?? 0);
+              raw = indW * ind + tW * (0.55 * teamRushDef + 0.45 * teamPassDef);
+            } else {
+              raw = 0.30 * (stZ.get(k) ?? 0) + 0.18 * (tZ.get(k) ?? 0) + 0.20 * (epaZ.get(k) ?? 0) +
+                    0.12 * (msZ.get(k) ?? 0) + 0.10 * ((pbuZ.get(k) ?? 0) + (intZ.get(k) ?? 0)) * 0.5 + 0.10 * teamRushDef;
+            }
           } else if (pos === 'CB') {
-            raw = 0.24 * (pbuZ.get(k) ?? 0) + 0.20 * (intZ.get(k) ?? 0) + 0.18 * (epaZ.get(k) ?? 0) +
-                  0.12 * (stZ.get(k) ?? 0) + 0.26 * teamPassDef;
+            if (cbV54Enabled) {
+              const tW = clamp(inputs.cbV54TeamDefW ?? 0.38, 0, 0.60);
+              const indW = 1 - tW;
+              // Solves shutdown-corner paradox: ZERO def_tot/def_ast/def_solo, ZERO neg pbp_pbu!
+              const ind = !defPbpDrop
+                ? 0.26 * (intCleanZ.get(k) ?? 0) + 0.20 * (pdOnlyZ.get(k) ?? 0) + 0.18 * (epaZ.get(k) ?? 0) +
+                  0.14 * (tdZ.get(k) ?? 0) + 0.12 * (tZ.get(k) ?? 0) + 0.10 * (msZ.get(k) ?? 0)
+                : 0.38 * (intCleanZ.get(k) ?? 0) + 0.28 * (pdOnlyZ.get(k) ?? 0) + 0.18 * (tdZ.get(k) ?? 0) + 0.16 * (tZ.get(k) ?? 0);
+              raw = indW * ind + tW * (0.80 * teamPassDef + 0.20 * teamDef);
+            } else {
+              raw = 0.24 * (pbuZ.get(k) ?? 0) + 0.20 * (intZ.get(k) ?? 0) + 0.18 * (epaZ.get(k) ?? 0) +
+                    0.12 * (stZ.get(k) ?? 0) + 0.26 * teamPassDef;
+            }
           } else {
-            raw = 0.24 * (stZ.get(k) ?? 0) + 0.20 * (intZ.get(k) ?? 0) + 0.16 * (pbuZ.get(k) ?? 0) +
-                  0.16 * (epaZ.get(k) ?? 0) + 0.08 * (tZ.get(k) ?? 0) + 0.16 * teamPassDef;
+            if (sV55Enabled) {
+              const tW = clamp(inputs.sV55TeamDefW ?? 0.30, 0, 0.55);
+              const indW = 1 - tW;
+              // Coverage playmaking + run-support havoc (zero tackle-sponge def_tot/def_ast, zero pbp_pbu/run_stops!)
+              const ind = !defPbpDrop
+                ? 0.26 * (intCleanZ.get(k) ?? 0) + 0.18 * (epaZ.get(k) ?? 0) + 0.14 * (pdOnlyZ.get(k) ?? 0) +
+                  0.12 * (mpZ.get(k) ?? 0) + 0.12 * (msZ.get(k) ?? 0) + 0.10 * (tZ.get(k) ?? 0) + 0.08 * (tdZ.get(k) ?? 0)
+                : 0.38 * (intCleanZ.get(k) ?? 0) + 0.24 * (pdOnlyZ.get(k) ?? 0) + 0.20 * (tZ.get(k) ?? 0) + 0.18 * (tdZ.get(k) ?? 0);
+              raw = indW * ind + tW * (0.70 * teamPassDef + 0.30 * teamRushDef);
+            } else {
+              raw = 0.24 * (stZ.get(k) ?? 0) + 0.20 * (intZ.get(k) ?? 0) + 0.16 * (pbuZ.get(k) ?? 0) +
+                    0.16 * (epaZ.get(k) ?? 0) + 0.08 * (tZ.get(k) ?? 0) + 0.16 * teamPassDef;
+            }
           }
           pushScored({
             season: s, team: x.agg.team, cfbd_id: x.agg.cfbd_id, name: x.agg.name,
@@ -2381,6 +2486,7 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
       let curTeEffWgp = 0, curTeVol = 0, curTeProd = 0, curTeBaseProd = 0, curTeRushSum = 0;
       let priorDecTeVol = 0, priorDecTeProd = 0, priorDecTeBaseProd = 0, priorDecTeRushSum = 0;
       let priorOnlyTeW = 0, priorOnlyTeProd = 0, teMaxDiffDisc = 1.0, teHasProvenP4Xfer = false;
+      let defHasProvenP4Xfer = false, defPriorVolTot = 0, defCurVolTot = 0, defPriorOnlyW = 0, defPriorOnlyProd = 0;
       let priorOnlyRushW = 0, priorOnlyRushProd = 0;
       let curGp = 0, curSnapsPg = 0, prevSnapsPg = 0, prevGp = 0, prevProd = 0, prevStarter = false;
       let curPassAtt = 0, curAdjRushAtt = 0, priorPassAtt = 0, priorSeasonPassAtt = 0, curQbEffWgp = 0;
@@ -2400,29 +2506,46 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
           : ((pos === 'WR' && wrV48Enabled) || (pos === 'TE' && teV49Enabled)) ? WR_RECENCY_BY_LAG_V48[lag]
           : RECENCY_BY_LAG[lag]) ?? 0;
         if (rw <= 0) continue;
-        // v4.1/v4.5/v4.8/v4.9: NEVER apply tierShift to current-season stats, and cap downward P4->G5 bonus at 0 for QB, RB, WR & TE!
+        // v4.1/v4.5/v4.8/v4.9/v5.2+: NEVER apply tierShift to current-season stats, and cap downward P4->G5 bonus at 0!
+        const defUp = isDefUpgraded(pos);
         const rawShift = h.season < targetSeason && h.team !== team ? getTierShift(h.team, team) : 0;
-        const tPenalty = (pos === 'QB' || (pos === 'RB' && rbV45Enabled) || (pos === 'WR' && wrV48Enabled) || (pos === 'TE' && teV49Enabled))
+        const tPenalty = (pos === 'QB' || (pos === 'RB' && rbV45Enabled) || (pos === 'WR' && wrV48Enabled) || (pos === 'TE' && teV49Enabled) || defUp)
           ? 0.22 * clamp(Math.max(0, rawShift), 0, 1.5)
           : (h.team !== team ? 0.22 * clamp(rawShift, -1.5, 1.5) : 0);
         const hProd = clamp(h.prodZ - tPenalty, -3, (pos === 'WR' && wrV48Enabled) ? 3.35 : (pos === 'TE' && teV49Enabled) ? 3.75 : 3.2);
         const isWrDiffSchool = pos === 'WR' && wrV48Enabled && h.season < targetSeason && h.team !== team;
         const isTeDiffSchool = pos === 'TE' && teV49Enabled && h.season < targetSeason && h.team !== team;
+        const isDefDiffSchool = defUp && h.season < targetSeason && h.team !== team;
         const isProvenP4ToP4Wr = isWrDiffSchool && wrV48cEnabled &&
           isP4Team(h.team, h.season) && isP4Team(team, targetSeason) &&
           (h.fbsRec ?? h.curRec ?? 0) >= 30;
         const isProvenP4ToP4Te = isTeDiffSchool &&
           isP4Team(h.team, h.season) && isP4Team(team, targetSeason) &&
           (h.fbsRec ?? h.curRec ?? 0) >= 15;
+        const isProvenP4ToP4Def = isDefDiffSchool &&
+          isP4Team(h.team, h.season) && isP4Team(team, targetSeason) &&
+          h.gp >= 4 && h.estSnapsPg >= STARTER_SNAPS_THRESHOLD[pos];
         if (isProvenP4ToP4Wr) wrHasProvenP4Xfer = true;
         if (isProvenP4ToP4Te) teHasProvenP4Xfer = true;
-        const wrSchoolDisc = isWrDiffSchool ? (isProvenP4ToP4Wr ? 0.90 : wrV48DiffSchoolDisc) : (isTeDiffSchool ? (isProvenP4ToP4Te ? 0.90 : 0.45) : 1.0);
+        if (isProvenP4ToP4Def) defHasProvenP4Xfer = true;
+        const wrSchoolDisc = isWrDiffSchool ? (isProvenP4ToP4Wr ? 0.90 : wrV48DiffSchoolDisc)
+          : isTeDiffSchool ? (isProvenP4ToP4Te ? 0.90 : 0.45)
+          : isDefDiffSchool ? (isProvenP4ToP4Def ? 0.90 : 0.55)
+          : 1.0;
         if (isWrDiffSchool && (lag === 1 || wrMaxDiffDisc === 1.0)) wrMaxDiffDisc = wrSchoolDisc;
         if (isTeDiffSchool && (lag === 1 || teMaxDiffDisc === 1.0)) teMaxDiffDisc = wrSchoolDisc;
         const effV = h.vol * rw * wrSchoolDisc;
         wVol += effV;
         wProd += hProd * effV;
         careerVol += h.vol;
+        if (defUp) {
+          if (h.season === targetSeason) defCurVolTot += h.vol;
+          else {
+            defPriorVolTot += h.vol;
+            defPriorOnlyW += effV;
+            defPriorOnlyProd += hProd * effV;
+          }
+        }
         if (pos === 'TE' && teV49Enabled) {
           const hBase = clamp((h.teBaseProdZ ?? h.prodZ) - tPenalty, -3, 3.6);
           const hRush = clamp(h.teRushBonusZ ?? 0, 0, 0.25);
@@ -2652,9 +2775,23 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
         }
       }
 
-      // v4.1/v4.5/v4.7/v4.8/v4.9: Clamp runaway TE bPri to [-1.00, +1.25] + two-stage walk-on reset!
-      let priorZ = pos === 'TE' && teV49Enabled ? clamp(rec.basePriorZ, -1.00, 1.25) : rec.basePriorZ;
-      if (pos === 'TE' && teV49Enabled && priorZ < 0) {
+      // v4.1/v4.5/v4.7/v4.8/v4.9/v5.2+: Clamp bPri to [-1.00, +1.25] + two-stage walk-on reset!
+      const defUpHere = isDefUpgraded(pos);
+      const legacyBasePriorZ = rec.basePriorZ;
+      let priorZ = ((pos === 'TE' && teV49Enabled) || defUpHere) ? clamp(rec.basePriorZ, -1.00, 1.25) : rec.basePriorZ;
+      if (defUpHere && priorZ < 0) {
+        const minV = MIN_QUALIFYING_VOL[pos];
+        const p4Def = isP4Team(team, targetSeason);
+        const totDefV = defCurVolTot + defPriorVolTot;
+        if (defPriorVolTot >= minV * 2.5 || (defPriorVolTot >= minV * 1.5 && p4Def)) {
+          const priorMeanDef = defPriorOnlyW > 0 ? defPriorOnlyProd / defPriorOnlyW : 0;
+          priorZ = clamp(priorMeanDef * (defPriorVolTot / (defPriorVolTot + minV * 1.2)), -0.35, 1.25);
+        } else if (totDefV >= minV * 2.5 || (totDefV >= minV * 1.5 && p4Def)) {
+          priorZ = 0;
+        } else if (totDefV >= minV * 1.1) {
+          priorZ = Math.max(priorZ, -0.35);
+        }
+      } else if (pos === 'TE' && teV49Enabled && priorZ < 0) {
         const careerRecTot = curFbsRec + priorFbsRec;
         const p4Te = isP4Team(team, targetSeason);
         if (priorFbsRec >= 60 || (priorFbsRec >= 40 && p4Te)) {
@@ -2759,6 +2896,13 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
                 (rbEffWgpCheck >= 5 && curSnapsPg >= STARTER_SNAPS_THRESHOLD.RB)
               )
             )
+        : defUpHere
+          ? (
+              // v5.2+: close GP=0..3 & low-snap cameo LTD_GP loopholes across DL/LB/CB/S!
+              throughWeek > 0 && tG >= 4 &&
+              curGp >= 4 && curGp < 0.72 * tG &&
+              (curSnapsPg >= STARTER_SNAPS_THRESHOLD[pos] || (prevStarter && curSnapsPg >= 0.80 * STARTER_SNAPS_THRESHOLD[pos]))
+            )
           : (
               throughWeek > 0 && tG >= 4 && (
                 (curGp >= 2 && curGp < 0.65 * tG && (curSnapsPg >= STARTER_SNAPS_THRESHOLD[pos] || prevStarter)) ||
@@ -2779,8 +2923,15 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
             ? ((wrV48cEnabled && wrHasProvenP4Xfer) ? 1.0 : (isTransfer ? 1.0 + 0.12 * clamp(1 - curFbsRec / 45, 0, 1) : 1.0))
           : (pos === 'TE' && teV49Enabled)
             ? (teHasProvenP4Xfer ? 1.0 : (isTransfer ? 1.0 + 0.12 * clamp(1 - curFbsRec / 30, 0, 1) : 1.0))
+          : defUpHere
+            ? (defHasProvenP4Xfer ? 1.0 : (isTransfer ? 1.0 + 0.12 * clamp(1 - defCurVolTot / Math.max(1, MIN_QUALIFYING_VOL[pos] * 1.5), 0, 1) : 1.0))
             : (isTransfer ? 1.12 : 1.0);
-      const effK = PRIOR_SHRINK_K[pos] * kMult * (injuryLimited ? 1.15 : 1.0);
+      const baseDefK = pos === 'DL' && dlV52Enabled && inputs.dlV52KPrior !== undefined ? inputs.dlV52KPrior
+        : pos === 'LB' && lbV53Enabled && inputs.lbV53KPrior !== undefined ? inputs.lbV53KPrior
+        : pos === 'CB' && cbV54Enabled && inputs.cbV54KPrior !== undefined ? inputs.cbV54KPrior
+        : pos === 'S' && sV55Enabled && inputs.sV55KPrior !== undefined ? inputs.sV55KPrior
+        : PRIOR_SHRINK_K[pos];
+      const effK = baseDefK * kMult * (injuryLimited ? 1.15 : 1.0);
       let prodZ: number | null = wVol > 0 ? clamp(wProd / wVol, -3, 3.2) : null;
       let rawZ = priorZ;
       let passBaseZ = priorZ;
@@ -2929,8 +3080,8 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
         rawZ = (wVol * prodZ + effK * anchorZ) / (wVol + effK);
       }
 
-      // v4.1/v4.3/v4.5/v4.8/v4.9: Developmental age bump ONLY on preseason_rating (throughWeek === 0) for QBs, RBs, WRs & TEs!
-      const applyAgeBump = (pos === 'QB' || (pos === 'RB' && rbV45Enabled) || (pos === 'WR' && wrV48Enabled) || (pos === 'TE' && teV49Enabled))
+      // v4.1/v4.3/v4.5/v4.8/v4.9/v5.2+: Developmental age bump ONLY on preseason_rating (throughWeek === 0)!
+      const applyAgeBump = (pos === 'QB' || (pos === 'RB' && rbV45Enabled) || (pos === 'WR' && wrV48Enabled) || (pos === 'TE' && teV49Enabled) || defUpHere)
         ? (throughWeek === 0 && careerVol > 0 && youthAdjZ === 0)
         : (careerVol > 0);
       const finalPlayerZ = round3(rawZ + (applyAgeBump ? devAgeBump(yr) : 0));
@@ -3063,7 +3214,8 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
         teProdBaseZ, teRushBonusZ, teYouthAdjZ,
         teDiffSchoolDisc: pos === 'TE' && teV49Enabled ? round2(teMaxDiffDisc) : undefined,
         teTaperDir: pos === 'TE' && teV49Enabled ? teTaperDir : undefined,
-        curOpponents, priorOpponents
+        curOpponents, priorOpponents,
+        legacyPriorZ: defUpHere ? round3(legacyBasePriorZ) : undefined
       });
     }
 
@@ -3074,7 +3226,7 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
       list.sort((a, b) => b.depthScore - a.depthScore || b.playerZ - a.playerZ);
       allByTeamPos.get(team)![pos] = list;
 
-      const weights = pos === 'OL' ? olDepthW : ENGINE_DEPTH_WEIGHTS[pos];
+      const weights = getDefDepthW(pos);
       const top = list.slice(0, weights.length);
       if (!top.length) {
         unitRosterRaw.get(team)![pos] = isServiceAcademy(team) ? 0 : UNRANKED_PRIOR_Z;
@@ -3097,7 +3249,7 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
     const vals: number[] = [];
     for (const t of teams) {
       const list = allByTeamPos.get(t)?.[pos] || [];
-      const w = pos === 'OL' ? olDepthW : ENGINE_DEPTH_WEIGHTS[pos];
+      const w = getDefDepthW(pos);
       const top = list.slice(0, w.length);
       let ws = 0, sw = 0;
       for (let i = 0; i < top.length; i++) { ws += top[i].priorZ * w[i]; sw += w[i]; }
@@ -3139,11 +3291,30 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
   }
 
   // Overall opponent roster talent prior (offense + defense combined, excluding QB to break circularity)
+  // Uses locked legacyPriorZ for upgraded OL/DEF rooms so non-target Step 7b has EXACT 0.000000 drift!
+  const lockedStdPreDef = {} as Record<'DL' | 'LB' | 'CB' | 'S', Record<string, number>>;
+  for (const pos of ['DL', 'LB', 'CB', 'S'] as const) {
+    const wLeg = ENGINE_DEPTH_WEIGHTS[pos];
+    const pVals: number[] = [];
+    for (const t of teams) {
+      const list = allByTeamPos.get(t)?.[pos] || [];
+      const top = list.slice(0, wLeg.length);
+      let wsP = 0, sw = 0;
+      for (let i = 0; i < top.length; i++) {
+        wsP += (top[i].legacyPriorZ ?? top[i].priorZ) * wLeg[i];
+        sw += wLeg[i];
+      }
+      pVals.push(sw > 0 ? wsP / sw : (isServiceAcademy(t) ? 0 : UNRANKED_PRIOR_Z));
+    }
+    const pm = mean(pVals), ps = stdDev(pVals);
+    lockedStdPreDef[pos] = {};
+    teams.forEach((t, i) => { lockedStdPreDef[pos][t] = (pVals[i] - pm) / ps; });
+  }
   const overallRosterTalentZ: Record<string, number> = {};
   {
     const rawComp = teams.map(t => {
       const offP = 0.40 * lockedStdPreOl[t] + 0.35 * stdUnitPrior.WR[t] + 0.15 * stdUnitPrior.RB[t] + 0.10 * stdUnitPrior.TE[t];
-      const defP = 0.35 * stdUnitPrior.DL[t] + 0.25 * stdUnitPrior.LB[t] + 0.25 * stdUnitPrior.CB[t] + 0.15 * stdUnitPrior.S[t];
+      const defP = 0.35 * lockedStdPreDef.DL[t] + 0.25 * lockedStdPreDef.LB[t] + 0.25 * lockedStdPreDef.CB[t] + 0.15 * lockedStdPreDef.S[t];
       return 0.50 * offP + 0.50 * defP;
     });
     const m = mean(rawComp), s = stdDev(rawComp);
@@ -3576,6 +3747,19 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
           const recPerIntGp = pl.curGp >= 4 ? cRec / pl.curGp : 99;
           if (cRec < (throughWeek >= 99 ? 12 : targetRec * 0.55) || (pl.curGp >= 4 && recPerIntGp < 1.3)) {
             const rotCap = round2(76.5 + clamp(recPerIntGp / 1.3, 0, 1) * 4.5);
+            rating = Math.min(rating, rotCap);
+          }
+        }
+
+        // v5.2-5.5: Smooth in-season volume confidence ramp & rotational-backup cap on upgraded DEF rooms
+        if (isDefUpgraded(pos) && throughWeek >= 6 && !pl.injuryLimited) {
+          const targetVol = throughWeek >= 99 ? minVol * 1.5 : Math.max(minVol * 0.7, minVol * 1.5 * (throughWeek / 12));
+          const volConf = clamp(pl.careerVol / Math.max(1, targetVol), 0, 1);
+          if (volConf < 1.0 && rating > 77.5) {
+            rating = round2(77.5 + (rating - 77.5) * (0.25 + 0.75 * volConf));
+          }
+          if (pl.curGp >= 4 && pl.estSnapsPg < 0.70 * snapThresh) {
+            const rotCap = round2(77.0 + clamp(pl.estSnapsPg / Math.max(0.1, 0.70 * snapThresh), 0, 1) * 4.5);
             rating = Math.min(rating, rotCap);
           }
         }

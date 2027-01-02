@@ -266,6 +266,20 @@ export type V4PlayerEngineInputs = {
   teV49Ex20Weight?: number;
   /** v4.9: optional TE depth weights override for 2022–2025 unit correlation sweep. */
   teV49DepthWeights?: [number, number, number];
+  /** v5.0: enable two-mode zero-leakage depth-chart overhaul (raw pre-filter workload + tier-adjusted preseason sorter + OL transfer credit). */
+  enableDepthV5?: boolean;
+  /** v5.0: weight on recent-3 team-games workload rate for 1 <= throughWeek < 99 (default 0.00; always 0.00 at throughWeek >= 99). */
+  depthV5RecentW?: number;
+  /** v5.0: teamGames horizon over which preseason depthScore decays linearly to 0 (default 4). */
+  depthV5DecayHorizon?: number;
+  /** v5.0: talent (playerZ) weight inside preseason depthScore (default 0.35). */
+  depthV5WTalent?: number;
+  /** v5.0: incumbent returning starter bonus inside preseason depthScore (default 0.10). */
+  depthV5IncBonus?: number;
+  /** v5.0: same-tier transfer workload multiplier inside preseason depthScore (default 0.85). */
+  depthV5SameTierMult?: number;
+  /** v5.0: G5/FCS -> P4 upward transfer workload multiplier inside preseason depthScore (default 0.50). */
+  depthV5UpTierMult?: number;
 };
 
 export type V4PlayerEngineResult = {
@@ -620,6 +634,32 @@ function classifyDlSubRole(
   return 'EDGE';
 }
 
+const POS_LOAD_SCALE: Record<Exclude<EnginePositionGroup, 'OL'>, number> = {
+  QB: 32,
+  RB: 14,
+  WR: 8.0,
+  TE: 4.5,
+  DL: 4.5,
+  LB: 6.0,
+  CB: 4.0,
+  S: 5.0
+};
+
+type RawGameLoadEntry = { week: number; qb: number; rb: number; rec: number; def: number };
+function getPosLoadFromEntry(pos: Exclude<EnginePositionGroup, 'OL'>, e: RawGameLoadEntry): number {
+  if (pos === 'QB') return e.qb;
+  if (pos === 'RB') return e.rb;
+  if (pos === 'WR' || pos === 'TE') return e.rec;
+  return e.def;
+}
+function getPosLoadFromAgg(pos: Exclude<EnginePositionGroup, 'OL'>, a: AggSeasonPlayer): number {
+  if (pos === 'QB') return a.pass_att + a.rush_car + a.pbp_sacks_taken;
+  if (pos === 'RB') return a.rush_car + a.rec;
+  if (pos === 'WR' || pos === 'TE') return a.rec * 1.6 + a.rush_car + a.pbp_targets * 0.65;
+  const ast = Math.max(0, a.def_tot - a.def_solo);
+  return a.pbp_def_inv * 0.75 + a.def_solo + 0.5 * ast + 2 * a.def_tfl + 2.5 * a.def_sacks + 2 * a.def_pd + 3 * a.def_int + 1.5 * a.def_hur;
+}
+
 function computeEstSnapsPg(pos: EnginePositionGroup, a: AggSeasonPlayer): number {
   const gp = Math.max(1, a.gp);
   if (pos === 'QB') return (a.pass_att + a.rush_car + a.pbp_sacks_taken) / gp;
@@ -905,6 +945,13 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
   const teV49BreakoutTaper = inputs.teV49BreakoutTaper ?? 0.25;
   const teV49Ex20Weight = inputs.teV49Ex20Weight ?? 0.04;
   const teDepthW = (teV49Enabled && inputs.teV49DepthWeights) ? inputs.teV49DepthWeights : ENGINE_DEPTH_WEIGHTS.TE;
+  const depthV5Enabled = Boolean(inputs.enableDepthV5);
+  const depthV5RecentW = clamp(inputs.depthV5RecentW ?? 0.00, 0, 0.75);
+  const depthV5DecayHorizon = Math.max(1, inputs.depthV5DecayHorizon ?? 4);
+  const depthV5WTalent = inputs.depthV5WTalent ?? 0.35;
+  const depthV5IncBonus = inputs.depthV5IncBonus ?? 0.10;
+  const depthV5SameTierMult = inputs.depthV5SameTierMult ?? 0.85;
+  const depthV5UpTierMult = inputs.depthV5UpTierMult ?? 0.50;
   const wrV48KPrior = inputs.wrV48KPrior ?? 40;
   const wrV48BreakoutTaper = inputs.wrV48BreakoutTaper ?? 0.25;
   const wrV48DiffSchoolDisc = inputs.wrV48DiffSchoolDisc ?? 0.45;
@@ -926,6 +973,14 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
   type RbOppEff = { ppa_rush_sum: number; ppa_rush_w: number; ngt_rush_plays: number; ngt_rush_succ: number; expl_pts: number; rush_car_w: number };
   const rbOppEffBySeason = new Map<number, Map<string, RbOppEff>>();
   const teamGamesBySeason = new Map<number, Map<string, number>>();
+  const rawAggByIdBySeason = new Map<number, Map<string, AggSeasonPlayer>>();
+  const rawAggByNameBySeason = new Map<number, Map<string, AggSeasonPlayer>>();
+  const rawAggsByTeamIdPrior = new Map<string, AggSeasonPlayer>();
+  const rawAggsByTeamNamePrior = new Map<string, AggSeasonPlayer>();
+  const rawAggsByIdOnlyPrior = new Map<string, AggSeasonPlayer[]>();
+  const rawAggsByNameOnlyPrior = new Map<string, AggSeasonPlayer[]>();
+  const rawAggGamesBySeason = new Map<number, Map<AggSeasonPlayer, Map<number, RawGameLoadEntry>>>();
+  const teamRecent3GameIdsBySeason = new Map<number, Map<string, Set<number>>>();
   const teamPassYdsBySeason = new Map<number, Map<string, number>>();
   const teamPassAttBySeason = new Map<number, Map<string, number>>();
   const teamRushCarBySeason = new Map<number, Map<string, number>>();
@@ -945,6 +1000,8 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
     const qbMapById = new Map<string, AggSeasonPlayer>();
     const qbMapByName = new Map<string, AggSeasonPlayer>();
     const tGames = new Map<string, Set<number>>();
+    const tGameWeek = new Map<string, Map<number, number>>();
+    const rawAggGames = new Map<AggSeasonPlayer, Map<number, RawGameLoadEntry>>();
     const tPy = new Map<string, number>();
     const tPa = new Map<string, number>();
     const tRc = new Map<string, number>();
@@ -958,6 +1015,10 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
     for (const r of filtered) {
       if (!tGames.has(r.team)) tGames.set(r.team, new Set());
       tGames.get(r.team)!.add(r.game_id);
+      if (depthV5Enabled && (s === targetSeason || s === maxPrior)) {
+        if (!tGameWeek.has(r.team)) tGameWeek.set(r.team, new Map());
+        tGameWeek.get(r.team)!.set(r.game_id, r.week);
+      }
       if (r.pass_yds > 0) tPy.set(r.team, (tPy.get(r.team) || 0) + r.pass_yds);
       if (r.pass_att > 0) tPa.set(r.team, (tPa.get(r.team) || 0) + r.pass_att);
       if (r.rush_car > 0) tRc.set(r.team, (tRc.get(r.team) || 0) + r.rush_car);
@@ -977,6 +1038,21 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
         mapById.set(`${r.team}|${idClean}`, agg);
       }
       addWeeklyRow(agg, r, 1.0, v44Enabled);
+
+      // v5.0: Pre-filter point-in-time raw participation load per (agg, game_id)
+      if (depthV5Enabled && (s === targetSeason || s === maxPrior)) {
+        if (!rawAggGames.has(agg)) rawAggGames.set(agg, new Map());
+        const gm = rawAggGames.get(agg)!;
+        const prevE = gm.get(r.game_id) || { week: r.week, qb: 0, rb: 0, rec: 0, def: 0 };
+        const astR = Math.max(0, r.def_tot - r.def_solo);
+        gm.set(r.game_id, {
+          week: r.week,
+          qb: prevE.qb + r.pass_att + r.rush_car + r.pbp_sacks_taken,
+          rb: prevE.rb + r.rush_car + r.rec,
+          rec: prevE.rec + r.rec * 1.6 + r.rush_car + r.pbp_targets * 0.65,
+          def: prevE.def + r.pbp_def_inv * 0.75 + r.def_solo + 0.5 * astR + 2 * r.def_tfl + 2.5 * r.def_sacks + 2 * r.def_pd + 3 * r.def_int + 1.5 * r.def_hur
+        });
+      }
 
       // v4.3: QB-only FCS-discounted accumulator (never modifies non-QB positions!)
       const isFbsOpp = fbsForSeason.size === 0 || fbsForSeason.has(r.opponent);
@@ -1043,6 +1119,42 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
     }
 
     aggsBySeason.set(s, [...map.values()]);
+    if (depthV5Enabled && (s === targetSeason || s === maxPrior)) {
+      rawAggByIdBySeason.set(s, mapById);
+      rawAggByNameBySeason.set(s, mapByName);
+      rawAggGamesBySeason.set(s, rawAggGames);
+      if (s === maxPrior) {
+        for (const [k, a] of mapById.entries()) {
+          rawAggsByTeamIdPrior.set(k, a);
+          const sep = k.indexOf('|');
+          if (sep >= 0) {
+            const idOnly = k.slice(sep + 1);
+            if (!rawAggsByIdOnlyPrior.has(idOnly)) rawAggsByIdOnlyPrior.set(idOnly, []);
+            rawAggsByIdOnlyPrior.get(idOnly)!.push(a);
+          }
+        }
+        for (const [k, a] of mapByName.entries()) {
+          rawAggsByTeamNamePrior.set(k, a);
+          const sep = k.indexOf('|');
+          if (sep >= 0) {
+            const nmOnly = k.slice(sep + 1);
+            if (!rawAggsByNameOnlyPrior.has(nmOnly)) rawAggsByNameOnlyPrior.set(nmOnly, []);
+            rawAggsByNameOnlyPrior.get(nmOnly)!.push(a);
+          }
+        }
+      }
+      if (s === targetSeason && throughWeek >= 1 && throughWeek < 99) {
+        const rec3 = new Map<string, Set<number>>();
+        for (const [tm, gw] of tGameWeek.entries()) {
+          const sortedGids = [...gw.entries()]
+            .sort((a, b) => b[1] - a[1] || b[0] - a[0])
+            .slice(0, 3)
+            .map(e => e[0]);
+          rec3.set(tm, new Set(sortedGids));
+        }
+        teamRecent3GameIdsBySeason.set(s, rec3);
+      }
+    }
     qbAggsBySeason.set(s, [...qbMap.values()]);
     qbGameDropbacksBySeason.set(s, qbGD);
     wrGameLoadBySeason.set(s, wrGL);
@@ -2055,11 +2167,18 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
         }
         const maturity = olMaturityBump(yr);
         const contBoost = retSameTeam ? 0.35 : yrsOnTeam >= 1 ? 0.20 : 0;
+        let olXferBoost = 0;
+        if (depthV5Enabled && isTransfer && yrsOnTeam === 0 && prevTeam) {
+          const prevIsP4 = isP4Team(prevTeam, maxPrior);
+          olXferBoost = prevIsP4
+            ? (yr >= 4 ? 0.25 : yr === 3 ? 0.18 : 0.08)
+            : (yr >= 4 ? 0.12 : yr === 3 ? 0.06 : 0.00);
+        }
         const olScore = olPrior + maturity + contBoost;
         byPos.get('OL')!.push({
           roster: p, pos: 'OL', subPos: null, year: yr, priorZ: round3(olPrior), prodZ: null,
           playerZ: round3(olScore), careerVol: yrsOnTeam * 30, curGp: tG, teamGames: tG,
-          estSnapsPg: 0, depthScore: olScore, isTransfer, prevTeam: isTransfer ? prevTeam : null,
+          estSnapsPg: 0, depthScore: olScore + olXferBoost, isTransfer, prevTeam: isTransfer ? prevTeam : null,
           injuryLimited: false, priorStarter: retSameTeam && yr >= 2,
           curPassAtt: 0, curAdjRushAtt: 0, priorPassAtt: 0, nonSackPassZ: 0
         });
@@ -2627,19 +2746,109 @@ export function computePlayerRatingsThroughWeek(inputs: V4PlayerEngineInputs): V
         rawZ = (wVol * prodZ + effK * anchorZ) / (wVol + effK);
       }
 
-      const displaySnapsPg = throughWeek > 0 && curGp > 0 ? curSnapsPg : prevSnapsPg;
-      const cameoGuard = throughWeek > 0 && curGp > 0 ? Math.min(curGp, 3) / 3 : Math.min(prevGp, 3) / 3;
-      const depthScore = (throughWeek > 0 && curGp > 0)
-        ? curSnapsPg * cameoGuard + 0.10 * priorZ + (injuryLimited ? 2.5 : 0)
-        : prevSnapsPg * cameoGuard + 0.55 * priorZ + 0.12 * (yr - 1);
-
       // v4.1/v4.3/v4.5/v4.8/v4.9: Developmental age bump ONLY on preseason_rating (throughWeek === 0) for QBs, RBs, WRs & TEs!
       const applyAgeBump = (pos === 'QB' || (pos === 'RB' && rbV45Enabled) || (pos === 'WR' && wrV48Enabled) || (pos === 'TE' && teV49Enabled))
         ? (throughWeek === 0 && careerVol > 0 && youthAdjZ === 0)
         : (careerVol > 0);
+      const finalPlayerZ = round3(rawZ + (applyAgeBump ? devAgeBump(yr) : 0));
+
+      let displaySnapsPg = throughWeek > 0 && curGp > 0 ? curSnapsPg : prevSnapsPg;
+      let depthScore: number;
+      if (depthV5Enabled) {
+        const curRawId = rawAggByIdBySeason.get(targetSeason);
+        const curRawName = rawAggByNameBySeason.get(targetSeason);
+        const curRawAgg = throughWeek > 0
+          ? ((p.cfbd_id && curRawId?.get(`${team}|${p.cfbd_id}`)) || (nk && curRawName?.get(`${team}|${nk}`)) || undefined)
+          : undefined;
+        const curRawGm = curRawAgg ? rawAggGamesBySeason.get(targetSeason)?.get(curRawAgg) : undefined;
+        let rawCurGp = 0;
+        let rawCurLoad = 0;
+        let rawRecent3Load = 0;
+        const rec3Set = (throughWeek >= 1 && throughWeek < 99) ? teamRecent3GameIdsBySeason.get(targetSeason)?.get(team) : undefined;
+        if (curRawGm) {
+          for (const [gid, entry] of curRawGm.entries()) {
+            const ld = getPosLoadFromEntry(pos, entry);
+            if (ld > 0) {
+              rawCurGp += 1;
+              rawCurLoad += ld;
+              if (rec3Set?.has(gid)) rawRecent3Load += ld;
+            }
+          }
+        }
+
+        // Prior season raw load (same team preferred; fallback to previous team for transfers)
+        let prevRawAgg = (p.cfbd_id && rawAggsByTeamIdPrior.get(`${team}|${p.cfbd_id}`))
+          || (nk && rawAggsByTeamNamePrior.get(`${team}|${nk}`))
+          || undefined;
+        if (!prevRawAgg && prevTeam) {
+          prevRawAgg = (p.cfbd_id && rawAggsByTeamIdPrior.get(`${prevTeam}|${p.cfbd_id}`))
+            || (nk && rawAggsByTeamNamePrior.get(`${prevTeam}|${nk}`))
+            || undefined;
+        }
+        // O(1) fallback for transfers whose prior stats came from a different team
+        if (!prevRawAgg) {
+          const cands = (p.cfbd_id ? rawAggsByIdOnlyPrior.get(p.cfbd_id) : undefined)
+            || (nk ? rawAggsByNameOnlyPrior.get(nk) : undefined);
+          if (cands) {
+            let bestLd = -1;
+            for (const a of cands) {
+              const ld = getPosLoadFromAgg(pos, a);
+              if (ld > bestLd) { bestLd = ld; prevRawAgg = a; }
+            }
+          }
+        }
+        const prevRawGm = prevRawAgg ? rawAggGamesBySeason.get(maxPrior)?.get(prevRawAgg) : undefined;
+        let prevTotalLoad = 0;
+        let prevSameTeamGp = 0;
+        if (prevRawGm && prevRawAgg) {
+          for (const entry of prevRawGm.values()) {
+            const ld = getPosLoadFromEntry(pos, entry);
+            if (ld > 0) {
+              prevTotalLoad += ld;
+              if (prevRawAgg.team === team) prevSameTeamGp += 1;
+            }
+          }
+        }
+        const prevTeamGames = prevRawAgg ? (teamGamesBySeason.get(maxPrior)?.get(prevRawAgg.team) ?? 12) : 12;
+        const posScale = POS_LOAD_SCALE[pos];
+        const normPrevLoad = (prevTeamGames > 0 ? prevTotalLoad / prevTeamGames : 0) / posScale;
+        const prevEarnedAtSameTeam = Boolean(prevRawAgg && prevRawAgg.team === team);
+        const curIsP4 = isP4Team(team, targetSeason);
+        const prevIsP4 = prevRawAgg ? isP4Team(prevRawAgg.team, maxPrior) : (prevTeam ? isP4Team(prevTeam, maxPrior) : curIsP4);
+        const xferMult = (!isTransfer || prevEarnedAtSameTeam)
+          ? 1.00
+          : (prevIsP4 && !curIsP4)
+            ? 0.90
+            : (prevIsP4 === curIsP4)
+              ? depthV5SameTierMult
+              : depthV5UpTierMult;
+        const isReturningStarter = !isTransfer && prevSameTeamGp >= 4 && (prevStarter || normPrevLoad >= 0.45);
+        const preDepthScore = normPrevLoad * xferMult + depthV5WTalent * finalPlayerZ + (isReturningStarter ? depthV5IncBonus : 0) + 0.04 * Math.min(yr - 1, 3);
+
+        const ytdLoadPerTg = tG > 0 ? rawCurLoad / tG : 0;
+        const useRecentW = (throughWeek >= 1 && throughWeek < 99 && tG > 0) ? depthV5RecentW : 0;
+        const recent3LoadPerTg = tG > 0 ? rawRecent3Load / Math.min(3, tG) : 0;
+        const effLoadPerTg = (1 - useRecentW) * ytdLoadPerTg + useRecentW * recent3LoadPerTg;
+        const normCurLoad = effLoadPerTg / posScale;
+        const inSeasonScore = rawCurGp > 0 ? normCurLoad + 0.06 * finalPlayerZ : -1.0 + 0.06 * finalPlayerZ;
+        const preWeight = throughWeek === 0 ? 1.0 : throughWeek >= 99 ? 0.0 : Math.max(0, 1 - tG / depthV5DecayHorizon);
+        depthScore = (1 - preWeight) * inSeasonScore + preWeight * preDepthScore;
+
+        if (throughWeek > 0 && (tG >= 4 || throughWeek >= 99)) {
+          displaySnapsPg = rawCurGp > 0 ? rawCurLoad / rawCurGp : 0;
+        } else {
+          displaySnapsPg = rawCurGp > 0 ? rawCurLoad / rawCurGp : prevSnapsPg;
+        }
+      } else {
+        const cameoGuard = throughWeek > 0 && curGp > 0 ? Math.min(curGp, 3) / 3 : Math.min(prevGp, 3) / 3;
+        depthScore = (throughWeek > 0 && curGp > 0)
+          ? curSnapsPg * cameoGuard + 0.10 * priorZ + (injuryLimited ? 2.5 : 0)
+          : prevSnapsPg * cameoGuard + 0.55 * priorZ + 0.12 * (yr - 1);
+      }
+
       byPos.get(pos)!.push({
         roster: p, pos, subPos, year: yr, priorZ: round3(priorZ), prodZ: prodZ !== null ? round3(prodZ) : null,
-        playerZ: round3(rawZ + (applyAgeBump ? devAgeBump(yr) : 0)),
+        playerZ: finalPlayerZ,
         careerVol: round2(careerVol), curGp, teamGames: tG,
         estSnapsPg: round2(displaySnapsPg), depthScore,
         isTransfer, prevTeam: isTransfer ? prevTeam : null,

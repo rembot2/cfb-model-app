@@ -600,6 +600,14 @@ async function main() {
     wrV48DiffSchoolDisc: getNumArg('--wr-disc', 0.45)
   } : { enableWrV48: false };
   const wrAlphaArg = wrV48Enabled ? getNumArg('--wr-alpha', 1.00) : 1.0;
+  const teV49Enabled = !process.argv.includes('--no-te-v49');
+  const teV49Opts = teV49Enabled ? {
+    enableTeV49: true,
+    teV49Ex20Weight: getNumArg('--te-exw', 0.00),
+    teV49KPrior: getNumArg('--te-kprior', 45),
+    teV49BreakoutTaper: getNumArg('--te-taper', 0.35)
+  } : { enableTeV49: false };
+  const teAlphaArg = teV49Enabled ? getNumArg('--te-alpha', 1.10) : 1.0;
   const qbV47Opts = qbV47Enabled ? {
     enableQbV47: true,
     qbV47DiffSchoolDisc: getNumArg('--qb-disc', 0.45),
@@ -616,7 +624,7 @@ async function main() {
   } : { enableQbV47: false };
   const nonQbAlphaMode = process.argv.includes('--nonqb-alpha') ? process.argv[process.argv.indexOf('--nonqb-alpha') + 1] : 'v46c_085';
   const nonQbOppAdjAlpha = nonQbAlphaMode === 'v46c_085'
-    ? { rb: 0.85, wr: wrAlphaArg, te: 1.0, dl: 0.22, lb: 0.22, cb: 0.22, s: 0.22 }
+    ? { rb: 0.85, wr: wrAlphaArg, te: teAlphaArg, dl: 0.22, lb: 0.22, cb: 0.22, s: 0.22 }
     : nonQbAlphaMode === 'v46c_090'
       ? { rb: 0.90, wr: 1.0, te: 1.0, dl: 0.22, lb: 0.22, cb: 0.22, s: 0.22 }
     : nonQbAlphaMode === 'v46c_095'
@@ -720,7 +728,7 @@ async function main() {
       season: s, throughWeek: 0, roster: rostersBySeason[s], priorRosters: rostersBySeason,
       recruits: allRecruits, weeklyBySeason, teamSeasonStats: allTeamStats,
       teamConferences: confBySeason, seasonContexts, returningProd: retRows, fbsTeams: fbsSet,
-      offCoachVotByTeam, nonQbOppAdjAlpha: { ...nonQbOppAdjAlpha, wr: 1.0 }, enableRbV45: true, enableRbV46: true, enableRbV46b: true, enableRbV46c: true, rbRelYpcMode: 'drop'
+      offCoachVotByTeam, nonQbOppAdjAlpha: { ...nonQbOppAdjAlpha, wr: 1.0, te: 1.0 }, enableRbV45: true, enableRbV46: true, enableRbV46b: true, enableRbV46c: true, rbRelYpcMode: 'drop'
     }) : undefined;
     const engPre = computePlayerRatingsThroughWeek({
       season: s, throughWeek: 0, roster: rostersBySeason[s], priorRosters: rostersBySeason,
@@ -729,7 +737,8 @@ async function main() {
       offCoachVotByTeam, nonQbOppAdjAlpha, enableRbV45: true, enableRbV46: true, enableRbV46b: true, enableRbV46c: true, rbRelYpcMode: 'drop',
       rbTeamPassOffOverride: v46cPreRef?.rbTeamPassOffByTeam,
       ...qbV47Opts,
-      ...wrV48Opts
+      ...wrV48Opts,
+      ...teV49Opts
     });
     engPreBySeason.set(s, engPre);
 
@@ -753,7 +762,7 @@ async function main() {
       preseasonLookup: preMap, fbsTeams: fbsSet, offCoachVotByTeam,
       qbCurrentSeasonContext: qbCurCtx,
       nonQbCurrentSeasonContext: qbCurCtx,
-      nonQbOppAdjAlpha: { ...nonQbOppAdjAlpha, wr: 1.0 },
+      nonQbOppAdjAlpha: { ...nonQbOppAdjAlpha, wr: 1.0, te: 1.0 },
       qbOffTalentOverride: v43Ref.qbOffTalentByTeam,
       qbOverallRosterTalentOverride: v43Ref.qbOverallRosterTalentByTeam,
       enableRbV45: true,
@@ -779,7 +788,8 @@ async function main() {
       enableRbV46c: true,
       rbRelYpcMode: 'drop',
       ...qbV47Opts,
-      ...wrV48Opts
+      ...wrV48Opts,
+      ...teV49Opts
     });
     engCurBySeason.set(s, engCur);
 
@@ -937,7 +947,8 @@ async function main() {
             enableRbV46c: true,
             rbRelYpcMode: 'drop',
             ...qbV47Opts,
-            ...wrV48Opts
+            ...wrV48Opts,
+            ...teV49Opts
           });
       engByWk.set(wk, engWk);
 
